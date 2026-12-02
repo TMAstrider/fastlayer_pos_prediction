@@ -1,0 +1,13 @@
+# Keep the Git repository focused on inference code.
+*
+!.gitignore
+!/models/
+!/models/**
+!/scripts/
+!/scripts/**
+
+# Local Python and model artifacts.
+__pycache__/
+*.py[cod]
+*.pt
+*.pth

@@ -1,0 +1,400 @@
+"""Point-direction network used by the query-conditioned pose scorer."""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class PointDirectionInteractionScorer(nn.Module):
+    """Score query-conditioned and area objectives over candidate directions."""
+
+    def __init__(
+        self,
+        point_channels: int = 6,
+        point_embedding_dim: int = 128,
+        interaction_hidden_dim: int = 64,
+        direction_hidden_dim: int = 64,
+        candidate_chunk_size: int = 32,
+        dropout: float = 0.1,
+        enable_history_head: bool = False,
+        history_hidden_dim: int = 64,
+        enable_query_head: bool = False,
+        query_hidden_dim: int = 64,
+    ) -> None:
+        super().__init__()
+        if point_embedding_dim < 1 or interaction_hidden_dim < 1:
+            raise ValueError("Point and interaction dimensions must be positive")
+        if (
+            direction_hidden_dim < 1
+            or candidate_chunk_size < 1
+            or history_hidden_dim < 1
+            or query_hidden_dim < 1
+        ):
+            raise ValueError("Direction, chunk and head dimensions must be positive")
+        self.candidate_chunk_size = candidate_chunk_size
+        self.point_mlp = nn.Sequential(
+            nn.Conv1d(point_channels, 64, 1, bias=False),
+            nn.BatchNorm1d(64),
+            nn.SiLU(inplace=True),
+            nn.Conv1d(64, 128, 1, bias=False),
+            nn.BatchNorm1d(128),
+            nn.SiLU(inplace=True),
+            nn.Conv1d(128, point_embedding_dim, 1, bias=False),
+            nn.BatchNorm1d(point_embedding_dim),
+            nn.SiLU(inplace=True),
+        )
+        self.direction_mlp = nn.Sequential(
+            nn.Linear(3, direction_hidden_dim),
+            nn.SiLU(inplace=True),
+            nn.LayerNorm(direction_hidden_dim),
+            nn.Linear(direction_hidden_dim, direction_hidden_dim),
+            nn.SiLU(inplace=True),
+        )
+        self.geometry_mlp = nn.Sequential(
+            nn.Linear(5, interaction_hidden_dim),
+            nn.SiLU(inplace=True),
+            nn.LayerNorm(interaction_hidden_dim),
+        )
+        self.point_condition = nn.Linear(
+            point_embedding_dim,
+            interaction_hidden_dim,
+            bias=False,
+        )
+        self.direction_condition = nn.Linear(
+            direction_hidden_dim,
+            2 * interaction_hidden_dim,
+        )
+        self.condition_refine = nn.Sequential(
+            nn.SiLU(inplace=True),
+            nn.LayerNorm(interaction_hidden_dim),
+            nn.Dropout(dropout),
+            nn.Linear(interaction_hidden_dim, interaction_hidden_dim),
+            nn.SiLU(inplace=True),
+            nn.LayerNorm(interaction_hidden_dim),
+        )
+        self.salience_head = nn.Linear(interaction_hidden_dim, 1)
+        self.score_head = nn.Sequential(
+            nn.Linear(
+                direction_hidden_dim + 2 * interaction_hidden_dim,
+                128,
+            ),
+            nn.SiLU(inplace=True),
+            nn.LayerNorm(128),
+            nn.Dropout(dropout),
+            nn.Linear(128, 64),
+            nn.SiLU(inplace=True),
+            nn.Linear(64, 1),
+        )
+        representation_dim = (
+            direction_hidden_dim + 2 * interaction_hidden_dim
+        )
+        self.history_head = (
+            nn.Sequential(
+                nn.Linear(representation_dim + 3, history_hidden_dim),
+                nn.SiLU(inplace=True),
+                nn.LayerNorm(history_hidden_dim),
+                nn.Dropout(dropout),
+                nn.Linear(history_hidden_dim, 1),
+            )
+            if enable_history_head
+            else None
+        )
+        query_feature_dim = 12
+        self.query_head = (
+            nn.Sequential(
+                nn.Linear(
+                    representation_dim + query_feature_dim,
+                    query_hidden_dim,
+                ),
+                nn.SiLU(inplace=True),
+                nn.LayerNorm(query_hidden_dim),
+                nn.Dropout(dropout),
+                nn.Linear(query_hidden_dim, 1),
+            )
+            if enable_query_head
+            else None
+        )
+
+    def _direction_representations(
+        self,
+        points: torch.Tensor,
+        directions: torch.Tensor,
+    ) -> torch.Tensor:
+        direction_count = directions.shape[1]
+        coordinates = points[:, :, :3]
+        normals = points[:, :, 3:6]
+        point_features = self.point_mlp(
+            points.transpose(1, 2).contiguous()
+        ).transpose(1, 2)
+        point_base = self.point_condition(point_features)
+        coordinate_radius = torch.linalg.vector_norm(
+            coordinates,
+            dim=-1,
+        )
+        representations = []
+        for start in range(
+            0,
+            direction_count,
+            self.candidate_chunk_size,
+        ):
+            chunk_directions = F.normalize(
+                directions[
+                    :,
+                    start:start + self.candidate_chunk_size,
+                ],
+                dim=-1,
+            )
+            chunk_size = chunk_directions.shape[1]
+            point_height = torch.einsum(
+                "bnd,bud->bun",
+                coordinates,
+                chunk_directions,
+            )
+            normal_dot = torch.einsum(
+                "bnd,bud->bun",
+                normals,
+                chunk_directions,
+            )
+            tangential_radius = torch.sqrt(
+                (
+                    coordinate_radius[:, None, :].square()
+                    - point_height.square()
+                ).clamp_min(0.0)
+            )
+            geometry = torch.stack(
+                [
+                    normal_dot,
+                    point_height,
+                    tangential_radius,
+                    normal_dot.abs(),
+                    coordinate_radius[:, None, :].expand(
+                        -1,
+                        chunk_size,
+                        -1,
+                    ),
+                ],
+                dim=-1,
+            )
+            geometry_embedding = self.geometry_mlp(geometry)
+            direction_embedding = self.direction_mlp(chunk_directions)
+            direction_scale, direction_bias = (
+                self.direction_condition(direction_embedding)
+                .chunk(2, dim=-1)
+            )
+            conditioned = (
+                point_base[:, None, :, :].expand(
+                    -1,
+                    chunk_size,
+                    -1,
+                    -1,
+                )
+                * (1.0 + direction_scale[:, :, None, :].tanh())
+                + direction_bias[:, :, None, :]
+                + geometry_embedding
+            )
+            conditioned = self.condition_refine(conditioned)
+            salience = self.salience_head(conditioned).squeeze(-1)
+            weighted = torch.sum(
+                conditioned
+                * torch.softmax(salience, dim=-1).unsqueeze(-1),
+                dim=2,
+            )
+            maximum = conditioned.amax(dim=2)
+            representations.append(torch.cat(
+                [
+                    direction_embedding,
+                    weighted,
+                    maximum,
+                ],
+                dim=-1,
+            ))
+        return torch.cat(representations, dim=1)
+
+    def forward(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        global_features: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del global_features
+        if candidate_features.shape[-1] != 3:
+            raise ValueError(
+                "Point-direction interaction accepts direction XYZ only"
+            )
+        representations = self._direction_representations(
+            points,
+            candidate_features[:, :, :3],
+        )
+        return self.score_head(representations).squeeze(-1)
+
+    def forward_dual(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        history_directions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return area scores and history logits."""
+        if self.history_head is None:
+            raise RuntimeError("History head was not enabled")
+        if candidate_features.shape[-1] != 3:
+            raise ValueError(
+                "Point-direction interaction accepts direction XYZ only"
+            )
+        if history_directions.shape != (points.shape[0], 3):
+            raise ValueError(
+                "history_directions must have shape [batch, 3]"
+            )
+        direction_count = candidate_features.shape[1]
+        directions = torch.cat(
+            [
+                candidate_features[:, :, :3],
+                history_directions[:, None, :],
+            ],
+            dim=1,
+        )
+        normalized_directions = F.normalize(directions, dim=-1)
+        representations = self._direction_representations(
+            points,
+            directions,
+        )
+        area_scores = self.score_head(
+            representations[:, :direction_count]
+        ).squeeze(-1)
+        history_logits = self.history_head(
+            torch.cat(
+                [representations, normalized_directions],
+                dim=-1,
+            )
+        ).squeeze(-1)
+        return (
+            area_scores,
+            history_logits[:, :direction_count],
+            history_logits[:, -1],
+        )
+
+    def _query_direction_features(
+        self,
+        points: torch.Tensor,
+        directions: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> torch.Tensor:
+        coordinates = points[:, :, :3]
+        normals = points[:, :, 3:6]
+        if query_masks.ndim == 2:
+            query_masks = query_masks[:, :, None]
+        if query_masks.shape != (*points.shape[:2], 1):
+            raise ValueError("query_masks must have shape [batch, points, 1]")
+        mask = query_masks[:, :, 0].to(points.dtype).clamp(0.0, 1.0)
+        count = mask.sum(dim=1, keepdim=True).clamp_min(1e-6)
+        fraction = mask.mean(dim=1, keepdim=True).expand(-1, 3)
+        query_centroid = torch.sum(
+            coordinates * mask[:, :, None],
+            dim=1,
+        ) / count
+        query_normal = torch.sum(
+            normals * mask[:, :, None],
+            dim=1,
+        ) / count
+        features = []
+        for start in range(
+            0,
+            directions.shape[1],
+            self.candidate_chunk_size,
+        ):
+            chunk_directions = F.normalize(
+                directions[:, start:start + self.candidate_chunk_size, :3],
+                dim=-1,
+            )
+            point_height = torch.einsum(
+                "bnd,bud->bun",
+                coordinates,
+                chunk_directions,
+            )
+            normal_dot = torch.einsum(
+                "bnd,bud->bun",
+                normals,
+                chunk_directions,
+            )
+            weighted_height = point_height * mask[:, None, :]
+            weighted_normal_dot = normal_dot * mask[:, None, :]
+            height_mean = weighted_height.sum(dim=2) / count
+            height_second = (
+                point_height.square() * mask[:, None, :]
+            ).sum(dim=2) / count
+            height_std = torch.sqrt(
+                (height_second - height_mean.square()).clamp_min(0.0)
+            )
+            height_max = torch.where(
+                mask[:, None, :] > 0.5,
+                point_height,
+                torch.full_like(point_height, -torch.inf),
+            ).amax(dim=2)
+            has_query = (mask.sum(dim=1) > 0)[:, None].expand(
+                -1,
+                chunk_directions.shape[1],
+            )
+            height_max = torch.where(
+                has_query,
+                height_max,
+                torch.zeros_like(height_max),
+            )
+            normal_dot_mean = weighted_normal_dot.sum(dim=2) / count
+            normal_dot_abs_mean = (
+                normal_dot.abs() * mask[:, None, :]
+            ).sum(dim=2) / count
+            downward_fraction = (
+                F.relu(-normal_dot) * mask[:, None, :]
+            ).sum(dim=2) / count
+            centroid_dot = torch.einsum(
+                "bd,bud->bu",
+                query_centroid,
+                chunk_directions,
+            )
+            query_normal_dot = torch.einsum(
+                "bd,bud->bu",
+                query_normal,
+                chunk_directions,
+            )
+            chunk_count = chunk_directions.shape[1]
+            features.append(torch.cat([
+                fraction[:, None, :].expand(-1, chunk_count, -1),
+                height_mean[:, :, None],
+                height_std[:, :, None],
+                height_max[:, :, None],
+                normal_dot_mean[:, :, None],
+                normal_dot_abs_mean[:, :, None],
+                downward_fraction[:, :, None],
+                centroid_dot[:, :, None],
+                query_normal_dot[:, :, None],
+                query_normal_dot.abs()[:, :, None],
+            ], dim=-1))
+        return torch.cat(features, dim=1)
+
+    def forward_conditioned(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return query-independent area scores and query violation logits."""
+        if self.query_head is None:
+            raise RuntimeError("Query head was not enabled")
+        if candidate_features.shape[-1] != 3:
+            raise ValueError(
+                "Point-direction interaction accepts direction XYZ only"
+            )
+        representations = self._direction_representations(
+            points,
+            candidate_features[:, :, :3],
+        )
+        area_scores = self.score_head(representations).squeeze(-1)
+        query_features = self._query_direction_features(
+            points,
+            candidate_features[:, :, :3],
+            query_masks,
+        )
+        violation_logits = self.query_head(
+            torch.cat([representations, query_features], dim=-1)
+        ).squeeze(-1)
+        return area_scores, violation_logits
