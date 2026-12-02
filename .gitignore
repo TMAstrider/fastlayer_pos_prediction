@@ -5,6 +5,24 @@
 !/models/**
 !/scripts/
 !/scripts/**
+!/tools/
+/tools/*
+!/tools/build_query_mask_comparison_scenes.py
+!/tools/build_query_support_labels.py
+!/tools/extract_pointclouds.py
+!/tools/generate_simplified_supports.py
+!/tools/recognize_part_features.py
+!/tools/render_query_face_examples.py
+!/tools/score_support_directions.py
+!/tools/support_area_scoring.py
+!/tools/train_pointnet_direction_scorer.py
+!/tools/train_pointnet_projection_scorer.py
+!/tools/train_projection_score_mlp.py
+!/configs/
+!/configs/**
+!/examples/
+!/examples/**
+!/requirements.txt
 
 # Local Python and model artifacts.
 __pycache__/

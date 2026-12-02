@@ -1,0 +1,21 @@
+{
+  "job_id": "shape_0223__442a4ddd085a",
+  "query_id": "feature_internal_cylinder_0002",
+  "point_count": 4096,
+  "query_mask_point_count": 62,
+  "protected_face_count": 218,
+  "conditioned": {
+    "direction_index": 107,
+    "query_violation_probability": 0.4660860300064087,
+    "protection_violation_count": 0,
+    "source_only_feasible": true
+  },
+  "no_condition": {
+    "direction_index": 254,
+    "query_violation_probability": 0.47489097714424133,
+    "protection_violation_count": 55,
+    "source_only_feasible": false,
+    "first_verified_rank": 40,
+    "first_verified_direction_index": 206
+  }
+}
