@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "bundle_type": "fastlayer_query_conditioned_pose_scorer",
+  "model": {
+    "checkpoint_config_name": "query_head_fast_source_only_932_all_100_test_v2_2026-11-25",
+    "architecture": "PointDirectionInteractionScorer",
+    "checkpoint_sha256": "f0b8207e01f2e9fa716cf7a01cd5f755bfecca82185216402d8c4eca8b17abf1"
+  },
+  "input": {
+    "point_count": 4096,
+    "point_channels": 6,
+    "channels": [
+      "x",
+      "y",
+      "z",
+      "normal_x",
+      "normal_y",
+      "normal_z"
+    ],
+    "normalization": "center XYZ by mean, divide XYZ by max point radius; normalize each normal",
+    "query_mask": "1 for sampled points belonging to protected no-support faces, else 0",
+    "direction_count": 256,
+    "direction_order": "fibonacci_sphere_v1; use directions.npy exactly"
+  },
+  "inference": {
+    "threshold": 0.5,
+    "ranking": "predicted query-feasible first, then descending model area score",
+    "final_acceptance": "deterministic support/query geometry verification is mandatory",
+    "label_mode": "source_only"
+  },
+  "files": {
+    "checkpoint": "query_head_model.pt",
+    "directions": "directions.npy"
+  },
+  "limitations": [
+    "source_only checks protected faces as support sources only",
+    "does not model support landing, protected volume traversal, or clearance",
+    "direction candidates are discrete; output is not a continuous rotation"
+  ]
+}

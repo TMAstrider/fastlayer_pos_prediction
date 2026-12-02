@@ -109,10 +109,7 @@ def main() -> None:
     parser.add_argument(
         "--bundle",
         type=Path,
-        default=Path(
-            "runs/query_head_fast_source_only_932_all_100_test_v2_2026-11-25/"
-            "inference_bundle"
-        ),
+        default=Path("inference_bundle"),
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--rules", type=Path, default=Path("configs/support_rules_v0.json"))

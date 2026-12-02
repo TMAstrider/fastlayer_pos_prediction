@@ -22,6 +22,7 @@
 !/configs/**
 !/examples/
 !/examples/**
+!/README.md
 !/requirements.txt
 
 # Local Python and model artifacts.
@@ -29,3 +30,7 @@ __pycache__/
 *.py[cod]
 *.pt
 *.pth
+
+# Self-contained inference bundle used by the minimal example.
+!/inference_bundle/
+!/inference_bundle/**

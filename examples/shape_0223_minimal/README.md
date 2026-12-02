@@ -21,10 +21,10 @@ Run from the repository root:
 python examples/shape_0223_minimal/reproduce.py
 ```
 
-The script reads the existing inference bundle from:
+The script reads the inference bundle included at the repository root:
 
 ```text
-runs/query_head_fast_source_only_932_all_100_test_v2_2026-11-25/inference_bundle
+inference_bundle/
 ```
 
 Use `--bundle` to point to a different exported bundle.
