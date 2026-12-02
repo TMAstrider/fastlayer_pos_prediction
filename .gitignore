@@ -8,11 +8,13 @@
 !/tools/
 /tools/*
 !/tools/build_query_mask_comparison_scenes.py
+!/tools/build_query_mask_preview_sheet.py
 !/tools/build_query_support_labels.py
 !/tools/extract_pointclouds.py
 !/tools/generate_simplified_supports.py
 !/tools/recognize_part_features.py
 !/tools/render_query_face_examples.py
+!/tools/render_query_mask_comparison_blender.py
 !/tools/score_support_directions.py
 !/tools/support_area_scoring.py
 !/tools/train_pointnet_direction_scorer.py

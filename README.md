@@ -44,7 +44,7 @@ Top-K 推荐位姿或无解
 
 单零件 preview 会生成 query 输入、带 query 推荐和无 query 推荐的三联图：
 
-![Query 条件位姿推荐三联图](artifacts/query_preview_shape0044/query_three_way.png)
+![Query 条件位姿推荐三联图](examples/query_preview_shape0044/query_three_way.png)
 
 图中：
 
