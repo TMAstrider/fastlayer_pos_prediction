@@ -1,0 +1,38 @@
+{
+  "name": "query_transformer_head_source_only_932_100_2026-12-08",
+  "train_dir": "/mnt/panxin/proj/fastlayer_pos_prediction/labels/query_support_fast_source_only_932_100_v2/train_all",
+  "validation_dir": null,
+  "init_model": "/mnt/panxin/proj/fastlayer_pos_prediction/runs/point_transformer_local_4096_922_10_100_2026-12-08/best_model.pt",
+  "train_part_count": 932,
+  "validation_part_count": 0,
+  "train_query_count": 5579,
+  "validation_query_count": 0,
+  "point_count": 4096,
+  "direction_count": 256,
+  "query_hidden_dim": 64,
+  "threshold": 0.5,
+  "positive_class_weight": 1.0,
+  "train_positive_direction_count": 931158,
+  "train_negative_direction_count": 497066,
+  "seed": 20261208,
+  "best_epoch": 7,
+  "backbone_frozen": true,
+  "trainable_prefixes": [
+    "query_head.",
+    "query_direction_projection.",
+    "query_attention.",
+    "query_attention_norm."
+  ],
+  "architecture": "point_transformer",
+  "model_config": {
+    "point_channels": 6,
+    "hidden_dim": 128,
+    "num_layers": 3,
+    "num_heads": 4,
+    "neighbor_count": 16,
+    "superpoint_count": 512,
+    "candidate_chunk_size": 32,
+    "direction_hidden_dim": 128,
+    "dropout": 0.1
+  }
+}

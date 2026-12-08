@@ -239,6 +239,26 @@ python scripts/evaluate_query_mask_ablation.py \
 
 完整实验设定和基线见 [EXPERIMENTS.md](EXPERIMENTS.md)。
 
+### 局部 Point Transformer 对照
+
+仓库同时提供局部点 self-attention＋方向 cross-attention 的实验实现：
+
+```bash
+python scripts/train_query_transformer_area.py \
+  --name point_transformer_local_4096_922_10_100_2026-12-08 \
+  --epochs 30 --batch-shapes 4 --patience 10
+```
+
+它复用相同 4096 点、256 方向、45° 面积标签和 query 标签。当前受控实验没有超过
+默认 PointNet：held-out Spearman 中位数为 `0.828 vs 0.912`，query 阈值 0.5
+下的 Top-1 可行率为 `65.5% vs 74.5%`。Transformer 单零件推理 P50 为
+`18.9 ms`，PointNet 为 `29.2 ms`。因此默认推荐模型仍是
+`query_head_fast_source_only_932_all_100_test_v2_2026-11-25`，新网络保留为
+后续采样和层数消融的实验分支。
+
+完整结果见
+[Point Transformer 实验报告](reports/query_transformer_source_only_4096_932_100_2026-12-08.md)。
+
 ## 仓库结构
 
 ```text

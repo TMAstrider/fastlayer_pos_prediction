@@ -1,0 +1,17 @@
+{
+  "checkpoint": "/mnt/panxin/proj/fastlayer_pos_prediction/runs/query_head_fast_source_only_932_all_100_test_v2_2026-11-25/query_head_model.pt",
+  "architecture": "point_direction",
+  "label_dir": "/mnt/panxin/proj/fastlayer_pos_prediction/labels/query_support_fast_source_only_932_100_v2/test",
+  "part_count": 100,
+  "point_count": 4096,
+  "direction_count": 256,
+  "query_count_per_part": 1,
+  "latency_ms": {
+    "mean": 31.410994987487793,
+    "p50": 29.180928230285645,
+    "p90": 40.71383209228516,
+    "p95": 42.14625263214111
+  },
+  "peak_cuda_allocated_bytes": 99628032,
+  "peak_cuda_reserved_bytes": 127926272
+}
