@@ -46,6 +46,12 @@ def export_bundle(checkpoint: Path, output_dir: Path, force: bool = False) -> Pa
     config = checkpoint_payload.get("config", {})
     point_count = int(config.get("point_count", 4096))
     direction_count = int(config.get("direction_count", 256))
+    architecture = str(config.get("architecture", "point_direction"))
+    architecture_name = (
+        "LocalPointTransformerQueryScorer"
+        if architecture == "point_transformer"
+        else "PointDirectionInteractionScorer"
+    )
     directions = np.asarray(
         [row["direction"] for row in fibonacci_directions(direction_count)],
         dtype=np.float32,
@@ -57,7 +63,8 @@ def export_bundle(checkpoint: Path, output_dir: Path, force: bool = False) -> Pa
         "bundle_type": "fastlayer_query_conditioned_pose_scorer",
         "model": {
             "checkpoint_config_name": config.get("name"),
-            "architecture": "PointDirectionInteractionScorer",
+            "architecture": architecture_name,
+            "architecture_id": architecture,
             "checkpoint_sha256": sha256(checkpoint_out),
         },
         "input": {

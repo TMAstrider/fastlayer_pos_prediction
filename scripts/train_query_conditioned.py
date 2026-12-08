@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 try:
     from models.query_conditioned import PointDirectionInteractionScorer
+    from models.query_transformer import LocalPointTransformerQueryScorer
     from models.query_support_scoring import hard_priority_ranking
     from tools.train_pointnet_direction_scorer import (
         random_rotations,
@@ -27,6 +28,7 @@ try:
     )
 except ModuleNotFoundError:
     from models.query_conditioned import PointDirectionInteractionScorer
+    from models.query_transformer import LocalPointTransformerQueryScorer
     from models.query_support_scoring import hard_priority_ranking
     from train_pointnet_direction_scorer import (
         PointDirectionInteractionScorer,
@@ -238,7 +240,7 @@ def make_query_inputs(
 
 
 def forward_conditioned_grouped(
-    model: PointDirectionInteractionScorer,
+    model: PointDirectionInteractionScorer | LocalPointTransformerQueryScorer,
     points: torch.Tensor,
     directions: torch.Tensor,
     query_masks: torch.Tensor,
@@ -265,6 +267,15 @@ def forward_conditioned_grouped(
         anchor = rows[0]
         part_points = points[anchor:anchor + 1]
         part_directions = directions[anchor:anchor + 1]
+        if hasattr(model, "forward_conditioned_queries"):
+            group_areas, group_logits = model.forward_conditioned_queries(
+                part_points,
+                part_directions,
+                query_masks[row_indices],
+            )
+            area_scores[row_indices] = group_areas
+            violation_logits[row_indices] = group_logits
+            continue
         representations = model._direction_representations(
             part_points,
             part_directions,
@@ -285,7 +296,7 @@ def forward_conditioned_grouped(
 
 @torch.no_grad()
 def predict_query_example_outputs(
-    model: PointDirectionInteractionScorer,
+    model: PointDirectionInteractionScorer | LocalPointTransformerQueryScorer,
     parts: list[dict[str, Any]],
     examples: list[tuple[int, int]],
     point_count: int,
@@ -641,22 +652,46 @@ def main() -> None:
         checkpoint_path = None
         checkpoint = None
         config = {
+            "architecture": "point_direction",
             "interaction_point_dim": 128,
             "interaction_hidden_dim": 64,
             "direction_hidden_dim": 128,
             "candidate_chunk_size": 16,
             "dropout": 0.1,
         }
-    model = PointDirectionInteractionScorer(
-        point_channels=6,
-        point_embedding_dim=int(config["interaction_point_dim"]),
-        interaction_hidden_dim=int(config["interaction_hidden_dim"]),
-        direction_hidden_dim=int(config["direction_hidden_dim"]),
-        candidate_chunk_size=int(config["candidate_chunk_size"]),
-        dropout=float(config["dropout"]),
-        enable_query_head=True,
-        query_hidden_dim=args.query_hidden_dim,
-    ).to(device)
+    architecture = str(config.get("architecture", "point_direction"))
+    if architecture == "point_transformer":
+        transformer_config = config.get("model_config", config)
+        model = LocalPointTransformerQueryScorer(
+            point_channels=int(transformer_config["point_channels"]),
+            hidden_dim=int(transformer_config["hidden_dim"]),
+            num_layers=int(transformer_config["num_layers"]),
+            num_heads=int(transformer_config["num_heads"]),
+            neighbor_count=int(transformer_config["neighbor_count"]),
+            superpoint_count=int(transformer_config["superpoint_count"]),
+            candidate_chunk_size=int(
+                transformer_config["candidate_chunk_size"]
+            ),
+            direction_hidden_dim=int(
+                transformer_config["direction_hidden_dim"]
+            ),
+            dropout=float(transformer_config["dropout"]),
+            enable_query_head=True,
+            query_hidden_dim=args.query_hidden_dim,
+        ).to(device)
+    elif architecture == "point_direction":
+        model = PointDirectionInteractionScorer(
+            point_channels=6,
+            point_embedding_dim=int(config["interaction_point_dim"]),
+            interaction_hidden_dim=int(config["interaction_hidden_dim"]),
+            direction_hidden_dim=int(config["direction_hidden_dim"]),
+            candidate_chunk_size=int(config["candidate_chunk_size"]),
+            dropout=float(config["dropout"]),
+            enable_query_head=True,
+            query_hidden_dim=args.query_hidden_dim,
+        ).to(device)
+    else:
+        raise ValueError(f"unsupported area architecture: {architecture}")
     if checkpoint is not None:
         incompatible = model.load_state_dict(
             checkpoint["model_state_dict"],
@@ -672,10 +707,24 @@ def main() -> None:
                 f"Area checkpoint mismatch: missing={missing}, "
                 f"unexpected={unexpected}"
             )
+    if architecture == "point_transformer":
+        trainable_prefixes = (
+            "query_head.",
+            "query_direction_projection.",
+            "query_attention.",
+            "query_attention_norm.",
+        )
+    else:
+        trainable_prefixes = ("query_head.",)
+    trainable_parameters = []
     for name, parameter in model.named_parameters():
-        parameter.requires_grad = name.startswith("query_head.")
+        parameter.requires_grad = name.startswith(trainable_prefixes)
+        if parameter.requires_grad:
+            trainable_parameters.append(parameter)
+    if not trainable_parameters:
+        raise RuntimeError("query training selected no trainable parameters")
     optimizer = torch.optim.AdamW(
-        model.query_head.parameters(),
+        trainable_parameters,
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
@@ -743,6 +792,10 @@ def main() -> None:
     for epoch in range(1, args.epochs + 1):
         model.eval()
         model.query_head.train()
+        if architecture == "point_transformer":
+            model.query_direction_projection.train()
+            model.query_attention.train()
+            model.query_attention_norm.train()
         part_order = np.random.permutation(len(train_parts))
         total_loss = 0.0
         batches = 0
@@ -781,7 +834,7 @@ def main() -> None:
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(
-                    model.query_head.parameters(),
+                    trainable_parameters,
                     2.0,
                 )
                 optimizer.step()
@@ -916,14 +969,36 @@ def main() -> None:
         "seed": args.seed,
         "best_epoch": best_epoch,
         "backbone_frozen": True,
-        "model_config": {
-            "point_channels": 6,
-            "interaction_point_dim": int(config["interaction_point_dim"]),
-            "interaction_hidden_dim": int(config["interaction_hidden_dim"]),
-            "direction_hidden_dim": int(config["direction_hidden_dim"]),
-            "candidate_chunk_size": int(config["candidate_chunk_size"]),
-            "dropout": float(config["dropout"]),
-        },
+        "trainable_prefixes": list(trainable_prefixes),
+        "architecture": architecture,
+        "model_config": (
+            {
+                key: value
+                for key, value in config.get("model_config", config).items()
+                if key in {
+                    "point_channels",
+                    "hidden_dim",
+                    "num_layers",
+                    "num_heads",
+                    "neighbor_count",
+                    "superpoint_count",
+                    "candidate_chunk_size",
+                    "direction_hidden_dim",
+                    "dropout",
+                }
+            }
+            if architecture == "point_transformer"
+            else {
+                "point_channels": 6,
+                "interaction_point_dim": int(config["interaction_point_dim"]),
+                "interaction_hidden_dim": int(
+                    config["interaction_hidden_dim"]
+                ),
+                "direction_hidden_dim": int(config["direction_hidden_dim"]),
+                "candidate_chunk_size": int(config["candidate_chunk_size"]),
+                "dropout": float(config["dropout"]),
+            }
+        ),
     }
     torch.save({
         "model_state_dict": model.state_dict(),

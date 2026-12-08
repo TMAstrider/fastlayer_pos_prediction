@@ -13,16 +13,21 @@ import torch
 
 try:
     from models.query_conditioned import PointDirectionInteractionScorer
+    from models.query_transformer import LocalPointTransformerQueryScorer
     from models.query_support_scoring import hard_priority_ranking
 except ModuleNotFoundError:  # pragma: no cover - direct script imports
     from query_conditioned import PointDirectionInteractionScorer
+    from query_transformer import LocalPointTransformerQueryScorer
     from query_support_scoring import hard_priority_ranking
 
 
 def load_query_model(
     checkpoint_path: Path,
     device: torch.device,
-) -> tuple[PointDirectionInteractionScorer, dict[str, Any]]:
+) -> tuple[
+    PointDirectionInteractionScorer | LocalPointTransformerQueryScorer,
+    dict[str, Any],
+]:
     """Load the query-conditioned checkpoint for inference or evaluation."""
     checkpoint = torch.load(
         checkpoint_path,
@@ -36,16 +41,34 @@ def load_query_model(
             "query checkpoint has no model_config; retrain it with "
             "scripts/train_query_conditioned.py"
         )
-    model = PointDirectionInteractionScorer(
-        point_channels=int(model_config["point_channels"]),
-        point_embedding_dim=int(model_config["interaction_point_dim"]),
-        interaction_hidden_dim=int(model_config["interaction_hidden_dim"]),
-        direction_hidden_dim=int(model_config["direction_hidden_dim"]),
-        candidate_chunk_size=int(model_config["candidate_chunk_size"]),
-        dropout=float(model_config["dropout"]),
-        enable_query_head=True,
-        query_hidden_dim=int(config["query_hidden_dim"]),
-    ).to(device)
+    architecture = str(config.get("architecture", "point_direction"))
+    if architecture == "point_transformer":
+        model = LocalPointTransformerQueryScorer(
+            point_channels=int(model_config["point_channels"]),
+            hidden_dim=int(model_config["hidden_dim"]),
+            num_layers=int(model_config["num_layers"]),
+            num_heads=int(model_config["num_heads"]),
+            neighbor_count=int(model_config["neighbor_count"]),
+            superpoint_count=int(model_config["superpoint_count"]),
+            candidate_chunk_size=int(model_config["candidate_chunk_size"]),
+            direction_hidden_dim=int(model_config["direction_hidden_dim"]),
+            dropout=float(model_config["dropout"]),
+            enable_query_head=True,
+            query_hidden_dim=int(config["query_hidden_dim"]),
+        ).to(device)
+    elif architecture in {"point_direction", "pointnet_point_direction"}:
+        model = PointDirectionInteractionScorer(
+            point_channels=int(model_config["point_channels"]),
+            point_embedding_dim=int(model_config["interaction_point_dim"]),
+            interaction_hidden_dim=int(model_config["interaction_hidden_dim"]),
+            direction_hidden_dim=int(model_config["direction_hidden_dim"]),
+            candidate_chunk_size=int(model_config["candidate_chunk_size"]),
+            dropout=float(model_config["dropout"]),
+            enable_query_head=True,
+            query_hidden_dim=int(config["query_hidden_dim"]),
+        ).to(device)
+    else:
+        raise ValueError(f"unsupported query model architecture: {architecture}")
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     return model, config
