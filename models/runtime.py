@@ -72,8 +72,9 @@ def load_query_model(
             candidate_chunk_size=int(model_config["candidate_chunk_size"]),
             dropout=float(model_config["dropout"]),
             enable_query_head=True,
-            query_hidden_dim=int(config["query_hidden_dim"]),
+            query_hidden_dim=int(config.get("query_hidden_dim", 64)),
             conditioning_stages=int(model_config.get("conditioning_stages", 1)),
+            query_point_pool=bool(model_config.get("query_point_pool", False)),
         ).to(device)
     else:
         raise ValueError(f"unsupported query model architecture: {architecture}")

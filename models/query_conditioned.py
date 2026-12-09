@@ -22,6 +22,7 @@ class PointDirectionInteractionScorer(nn.Module):
         enable_query_head: bool = False,
         query_hidden_dim: int = 64,
         conditioning_stages: int = 1,
+        query_point_pool: bool = False,
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -36,6 +37,7 @@ class PointDirectionInteractionScorer(nn.Module):
             raise ValueError("Direction, chunk and head dimensions must be positive")
         self.candidate_chunk_size = candidate_chunk_size
         self.conditioning_stages = int(conditioning_stages)
+        self.query_point_pool = query_point_pool
         self.point_mlp = nn.Sequential(
             nn.Conv1d(point_channels, 64, 1, bias=False),
             nn.BatchNorm1d(64),
@@ -121,7 +123,7 @@ class PointDirectionInteractionScorer(nn.Module):
             if enable_history_head
             else None
         )
-        query_feature_dim = 12
+        query_feature_dim = 12 + (interaction_hidden_dim if query_point_pool else 0)
         self.query_head = (
             nn.Sequential(
                 nn.Linear(
@@ -142,6 +144,19 @@ class PointDirectionInteractionScorer(nn.Module):
         points: torch.Tensor,
         directions: torch.Tensor,
     ) -> torch.Tensor:
+        return self._encode_directions(points, directions)[0]
+
+    def _encode_directions(
+        self,
+        points: torch.Tensor,
+        directions: torch.Tensor,
+        query_masks: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        mask = None
+        if query_masks is not None:
+            mask = query_masks.reshape(points.shape[:2]).to(points.dtype).clamp(0, 1)
+            mask = mask / mask.sum(dim=1, keepdim=True).clamp_min(1e-6)
+        query_pool = []
         direction_count = directions.shape[1]
         coordinates = points[:, :, :3]
         normals = points[:, :, 3:6]
@@ -233,6 +248,8 @@ class PointDirectionInteractionScorer(nn.Module):
                 dim=2,
             )
             maximum = conditioned.amax(dim=2)
+            if mask is not None:
+                query_pool.append(torch.einsum("bunh,bn->buh", conditioned, mask))
             representations.append(torch.cat(
                 [
                     direction_embedding,
@@ -241,7 +258,10 @@ class PointDirectionInteractionScorer(nn.Module):
                 ],
                 dim=-1,
             ))
-        return torch.cat(representations, dim=1)
+        return (
+            torch.cat(representations, dim=1),
+            torch.cat(query_pool, dim=1) if query_pool else None,
+        )
 
     def forward(
         self,
@@ -416,16 +436,17 @@ class PointDirectionInteractionScorer(nn.Module):
             raise ValueError(
                 "Point-direction interaction accepts direction XYZ only"
             )
-        representations = self._direction_representations(
-            points,
-            candidate_features[:, :, :3],
-        )
-        area_scores = self.score_head(representations).squeeze(-1)
         query_features = self._query_direction_features(
             points,
             candidate_features[:, :, :3],
             query_masks,
         )
+        representations, pooled = self._encode_directions(
+            points, candidate_features, query_masks if self.query_point_pool else None
+        )
+        area_scores = self.score_head(representations).squeeze(-1)
+        if pooled is not None:
+            query_features = torch.cat((query_features, pooled), dim=-1)
         violation_logits = self.query_head(
             torch.cat([representations, query_features], dim=-1)
         ).squeeze(-1)

@@ -67,7 +67,10 @@ def load_area_model(
         ).to(device)
     else:
         raise ValueError(f"unsupported area architecture: {architecture}")
-    model.load_state_dict(checkpoint["model_state_dict"])
+    state = checkpoint["model_state_dict"]
+    if architecture == "point_direction_multistage":
+        state = {key: value for key, value in state.items() if not key.startswith("query_head.")}
+    model.load_state_dict(state)
     model.eval()
     return model, config
 

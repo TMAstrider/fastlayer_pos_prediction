@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 import time
 from pathlib import Path
@@ -40,7 +39,7 @@ def build_examples(parts):
 
 
 @torch.no_grad()
-def predict_area(model, parts, point_count, device, use_bf16):
+def predict_area(model, parts, device, use_bf16):
     model.eval()
     outputs = []
     for part in parts:
@@ -102,10 +101,19 @@ def main():
                           else "cpu" if args.device == "auto" else args.device)
     amp = bool(args.amp and device.type == "cuda")
     generator = torch.Generator(device=device).manual_seed(args.seed)
-    load = lambda directory: load_dataset(discover_label_paths((ROOT / directory).resolve()))
-    fit_parts, dev_parts, test_parts = map(load, (args.fit_dir, args.dev_dir, args.test_dir))
-    if len(fit_parts[0]["points"]) != args.point_count:
+    fit_parts, dev_parts, test_parts = (
+        load_dataset(discover_label_paths((ROOT / directory).resolve()))
+        for directory in (args.fit_dir, args.dev_dir, args.test_dir)
+    )
+    if any(len(part["points"]) != args.point_count
+           for split in (fit_parts, dev_parts, test_parts) for part in split):
         raise ValueError("point count does not match dataset")
+    for part in (*fit_parts, *dev_parts, *test_parts):
+        part["targets"] = score_from_lower_is_better(part["areas"]).astype(np.float32)
+        part["record"] = {
+            "source_project": part["metadata"].get("source_project", ""),
+            "source_part_id": Path(part["path"]).stem,
+        }
 
     checkpoint = torch.load((ROOT / args.init_model).resolve(), map_location="cpu", weights_only=False)
     base_config = checkpoint["config"]
@@ -119,7 +127,16 @@ def main():
         enable_query_head=True,
         query_hidden_dim=args.query_hidden_dim,
         conditioning_stages=args.conditioning_stages,
-    ).to(device)
+        query_point_pool=True,
+    )
+    # Both depths start with the same query head weights and training seed.
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(args.seed)
+        for layer in model.query_head:
+            if hasattr(layer, "reset_parameters"):
+                layer.reset_parameters()
+    model.to(device)
+    seed_everything(args.seed)
     compatible = model.load_state_dict(checkpoint["model_state_dict"], strict=False)
     unexpected = compatible.unexpected_keys
     allowed_missing = ("extra_direction_conditions.", "extra_condition_refines.", "query_head.")
@@ -144,6 +161,7 @@ def main():
         "candidate_chunk_size": int(base_config["candidate_chunk_size"]),
         "dropout": float(base_config["dropout"]),
         "conditioning_stages": args.conditioning_stages,
+        "query_point_pool": True,
     }
     config = {
         "name": args.name,
@@ -157,11 +175,13 @@ def main():
         "fit_count": len(fit_parts), "dev_count": len(dev_parts), "test_count": len(test_parts),
         "fit_query_count": len(train_examples), "dev_query_count": len(dev_examples),
         "model_config": model_config,
-        "epochs": args.epochs, "batch_examples": args.batch_examples,
+        "epochs": args.epochs, "patience": args.patience, "batch_examples": args.batch_examples,
         "area_learning_rate": args.area_lr, "query_learning_rate": args.query_lr,
         "area_weight": args.area_weight, "query_weight": args.query_weight,
-        "query_positive_weight": float(pos_weight), "query_threshold": args.query_threshold,
-        "amp_bfloat16": amp, "seed": args.seed,
+        "query_positive_weight": float(pos_weight), "query_hidden_dim": args.query_hidden_dim,
+        "threshold": args.query_threshold, "weight_decay": args.weight_decay,
+        "amp_bfloat16": amp, "seed": args.seed, "device": str(device),
+        "parameters": sum(p.numel() for p in model.parameters()),
         "training": "one query sampled per part per epoch; area and query losses jointly update all stages",
     }
     (run_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -182,11 +202,11 @@ def main():
         batches = 0
         for start in range(0, len(chosen), args.batch_examples):
             examples = chosen[start:start + args.batch_examples]
-            points, directions, masks, violation_targets, areas = make_query_inputs(
+            points, directions, masks, violation_targets, _ = make_query_inputs(
                 fit_parts, examples, args.point_count, device, True, generator
             )
             targets = torch.from_numpy(np.stack([
-                score_from_lower_is_better(fit_parts[i]["areas"]).astype(np.float32)
+                fit_parts[i]["targets"]
                 for i, _ in examples
             ])).to(device)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
@@ -214,14 +234,8 @@ def main():
         )
         query_metric = query_metrics(dev_parts, dev_examples, dev_probabilities, args.query_threshold,
                                      area_costs=[-x for x in dev_scores])
-        area_predictions = predict_area(model, dev_parts, args.point_count, device, amp)
-        area_eval_parts = [{
-            **part,
-            "targets": score_from_lower_is_better(part["areas"]).astype(np.float32),
-            "record": {"source_project": part.get("metadata", {}).get("source_project", "dev"),
-                       "source_part_id": part.get("metadata", {}).get("job_id", str(i))},
-        } for i, part in enumerate(dev_parts)]
-        area_metric, _ = evaluate_parts(area_eval_parts, area_predictions)
+        area_predictions = predict_area(model, dev_parts, device, amp)
+        area_metric, _ = evaluate_parts(dev_parts, area_predictions)
         query_coverage = float(query_metric["top5_condition_oracle_coverage_rate"] or 0.0)
         query_top1 = float(query_metric["top1_exact_verified_feasible_rate"] or 0.0)
         area_selection = development_selection_score(area_metric)
@@ -240,6 +254,7 @@ def main():
             "dev_feasible_recall": query_metric["feasible_recall"],
             "dev_query_top1_verified": query_metric["top1_exact_verified_feasible_rate"],
             "dev_query_top5_coverage": query_metric["top5_condition_oracle_coverage_rate"],
+            "dev_query_top5_within_10pct": query_metric["top5_conditional_within_10pct_rate"],
             "dev_area_selection_score": area_selection,
             "selection_query_top5_coverage": query_coverage,
             "selection_query_top1_verified": query_top1,
@@ -261,21 +276,15 @@ def main():
                 break
 
     model.load_state_dict(best_state)
+    test_examples = build_examples(test_parts)
     test_scores, test_probabilities = predict_queries(
-        model, test_parts, build_examples(test_parts), args.point_count,
+        model, test_parts, test_examples, args.point_count,
         args.batch_examples, device, amp
     )
-    test_examples = build_examples(test_parts)
     query_test = query_metrics(test_parts, test_examples, test_probabilities,
                                args.query_threshold, area_costs=[-x for x in test_scores])
-    area_test_scores = predict_area(model, test_parts, args.point_count, device, amp)
-    area_test_parts = [{
-        **part,
-        "targets": score_from_lower_is_better(part["areas"]).astype(np.float32),
-        "record": {"source_project": part.get("metadata", {}).get("source_project", "test"),
-                   "source_part_id": part.get("metadata", {}).get("job_id", str(i))},
-    } for i, part in enumerate(test_parts)]
-    area_test, per_part = evaluate_parts(area_test_parts, area_test_scores)
+    area_test_scores = predict_area(model, test_parts, device, amp)
+    area_test, per_part = evaluate_parts(test_parts, area_test_scores)
     metrics = {
         "dataset": {"fit_parts": len(fit_parts), "dev_parts": len(dev_parts),
                     "test_parts": len(test_parts), "fit_queries": len(train_examples),

@@ -251,6 +251,9 @@ def forward_conditioned_grouped(
     """Evaluate many queries while computing each part representation once."""
     if len(part_indices) != points.shape[0]:
         raise ValueError("part indices must match the query batch")
+    if isinstance(model, PointDirectionInteractionScorer) and model.query_point_pool:
+        areas, logits = model.forward_conditioned(points, directions, query_masks)
+        return areas.float(), logits.float()
     grouped: dict[int, list[int]] = {}
     for row, part_index in enumerate(part_indices):
         grouped.setdefault(int(part_index), []).append(row)
@@ -377,6 +380,8 @@ def query_metrics(
     top1_verified_feasible = []
     top5_verified_feasible = []
     top10_verified_feasible = []
+    top5_within_10pct = 0
+    top10_within_10pct = 0
     verified_area_ratios = []
     top1_area_ratios = []
     has_feasible_count = 0
@@ -440,6 +445,12 @@ def query_metrics(
             float(geometry_areas[actual_feasible].min())
             if has_feasible else None
         )
+        if condition_oracle_area is not None:
+            near_optimal = actual_feasible & (
+                geometry_areas <= 1.10 * condition_oracle_area + 1e-9
+            )
+            top5_within_10pct += int(near_optimal[ranked[:5]].any())
+            top10_within_10pct += int(near_optimal[ranked[:10]].any())
         if (
             len(verified)
             and condition_oracle_area is not None
@@ -514,6 +525,12 @@ def query_metrics(
         "top10_condition_oracle_coverage_rate": (
             float(sum(top10_verified_feasible) / has_feasible_count)
             if has_feasible_count else None
+        ),
+        "top5_conditional_within_10pct_rate": (
+            top5_within_10pct / has_feasible_count if has_feasible_count else None
+        ),
+        "top10_conditional_within_10pct_rate": (
+            top10_within_10pct / has_feasible_count if has_feasible_count else None
         ),
         "no_feasible_query_count": no_feasible_query_count,
         "predicted_no_feasible_query_count": predicted_no_feasible_count,
@@ -684,7 +701,7 @@ def main() -> None:
             enable_query_head=True,
             query_hidden_dim=args.query_hidden_dim,
         ).to(device)
-    elif architecture in {"point_direction", "point_direction_multistage"}:
+    elif architecture == "point_direction":
         model = PointDirectionInteractionScorer(
             point_channels=6,
             point_embedding_dim=int(config["interaction_point_dim"]),
@@ -694,11 +711,7 @@ def main() -> None:
             dropout=float(config["dropout"]),
             enable_query_head=True,
             query_hidden_dim=args.query_hidden_dim,
-            conditioning_stages=int(config.get("conditioning_stages", 1)),
         ).to(device)
-    elif architecture == "point_direction_multistage":
-        trainable_prefixes = ("query_head.", "extra_direction_conditions.",
-                              "extra_condition_refines.", "direction_condition.")
     else:
         raise ValueError(f"unsupported area architecture: {architecture}")
     if checkpoint is not None:
@@ -1008,7 +1021,6 @@ def main() -> None:
                 "direction_hidden_dim": int(config["direction_hidden_dim"]),
                 "candidate_chunk_size": int(config["candidate_chunk_size"]),
                 "dropout": float(config["dropout"]),
-                "conditioning_stages": int(config.get("conditioning_stages", 1)),
             }
         ),
     }

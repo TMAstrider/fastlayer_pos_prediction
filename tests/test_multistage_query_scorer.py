@@ -15,6 +15,7 @@ class MultiStageQueryScorerTests(unittest.TestCase):
             enable_query_head=True,
             conditioning_stages=3,
             dropout=0.0,
+            query_point_pool=True,
         )
         points = torch.randn(2, 64, 6)
         directions = torch.nn.functional.normalize(torch.randn(2, 12, 3), dim=-1)
@@ -27,6 +28,36 @@ class MultiStageQueryScorerTests(unittest.TestCase):
         loss.backward()
         for module in (model.extra_direction_conditions, model.extra_condition_refines):
             self.assertTrue(all(parameter.grad is not None for parameter in module.parameters()))
+
+    def test_pooling_respects_query_without_changing_area_scores(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(7)
+            model = PointDirectionInteractionScorer(
+                point_embedding_dim=32,
+                interaction_hidden_dim=16,
+                direction_hidden_dim=24,
+                candidate_chunk_size=4,
+                enable_query_head=True,
+                conditioning_stages=3,
+                query_point_pool=True,
+            ).eval()
+            points = torch.randn(1, 32, 6)
+            directions = torch.nn.functional.normalize(torch.randn(1, 8, 3), dim=-1)
+        mask = torch.zeros(1, 32, 1)
+        mask[:, :8] = 1
+        with torch.no_grad():
+            area, logits = model.forward_conditioned(points, directions, mask)
+            other_area, other_logits = model.forward_conditioned(points, directions, 1 - mask)
+            empty_area, empty_logits = model.forward_conditioned(points, directions, mask * 0)
+            _, pooled = model._encode_directions(points, directions, mask)
+            _, other_pooled = model._encode_directions(points, directions, 1 - mask)
+            _, empty_pooled = model._encode_directions(points, directions, mask * 0)
+        torch.testing.assert_close(area, other_area)
+        torch.testing.assert_close(area, empty_area)
+        self.assertFalse(torch.allclose(logits, other_logits))
+        self.assertFalse(torch.allclose(pooled, other_pooled))
+        torch.testing.assert_close(empty_pooled, torch.zeros_like(empty_pooled))
+        self.assertTrue(torch.isfinite(empty_logits).all())
 
     def test_old_point_direction_weights_load_into_multistage_model(self):
         original = PointDirectionInteractionScorer(
