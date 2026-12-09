@@ -22,10 +22,15 @@
 !/tools/train_projection_score_mlp.py
 !/configs/
 !/configs/**
+!/packaging/
+!/packaging/**
 !/examples/
 !/examples/**
 !/README.md
 !/requirements.txt
+!/requirements-windows-runtime.txt
+!/requirements-windows-build.txt
+!/requirements-export.txt
 
 # Local Python and model artifacts.
 __pycache__/

@@ -13,6 +13,9 @@
 | `benchmark_query_inference.py` | 测量单零件完整 query 推理延迟和峰值显存 |
 | `run_query_preview.py` | 单零件推理和三联图 |
 | `export_model_bundle.py` | 从实验 checkpoint 导出推理 bundle |
+| `export_onnx_model.py` | 从推理 bundle 导出软件集成用 ONNX |
+| `verify_onnx_model.py` | 对比 ONNX 与 PyTorch 的方向评分和排序 |
+| `run_fastpose_exe.py` | Windows EXE 的单零件命令行入口 |
 
 权重仍写入或读取原实验目录 `runs/<experiment>/`。辅助数据检查、支撑代理和渲染
 脚本继续放在 `tools/`。

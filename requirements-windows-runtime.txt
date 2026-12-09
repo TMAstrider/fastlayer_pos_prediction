@@ -1,0 +1,4 @@
+# Pin CPU wheels so the same EXE can be reproduced on Windows and Wine.
+numpy==1.26.4
+scipy==1.11.4
+onnxruntime==1.32.0

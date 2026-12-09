@@ -177,6 +177,56 @@ python scripts/run_query_preview.py \
   --output-dir artifacts/query_preview_part01
 ```
 
+## Windows EXE 和 ONNX
+
+给 FastLayer 软件集成时只需要两个文件：
+
+```text
+tools\pose_AI\EXE\FastPose_Type1.exe
+tools\pose_AI\Models\FastPose_Type1.onnx
+```
+
+ONNX 可以在这台 Linux 服务器上导出；Windows EXE 必须在 Windows 环境或
+Windows CI 中打包：
+
+```bash
+python scripts/export_onnx_model.py \
+  --bundle inference_bundle \
+  --output artifacts/fastpose_windows/Models/FastPose_Type1.onnx \
+  --force
+python scripts/verify_onnx_model.py \
+  --model artifacts/fastpose_windows/Models/FastPose_Type1.onnx
+```
+
+Windows 上运行：
+
+```powershell
+.\packaging\build_windows.ps1
+```
+
+干净 clone 中还没有 ONNX 时，脚本会先自动导出并验证
+`FastPose_Type1.onnx`，再安装 PyInstaller 并生成 EXE；已存在 ONNX 时可以加
+`-ForceExport` 强制重新导出。
+
+集成命令行：
+
+```powershell
+.\FastPose_Type1.exe `
+  --mesh "E:\FastLayer\tools\pose_AI\EXE\test.stl" `
+  --query "E:\FastLayer\tools\pose_AI\EXE\query.json" `
+  --output-dir "E:\FastLayer\tools\pose_AI\EXE\out" `
+  --model "E:\FastLayer\tools\pose_AI\Models\FastPose_Type1.onnx"
+```
+
+结果写入 `out\result.json`。模型 Top-K 只作为预筛选，EXE 会继续做保护面
+确定性复核，并从候选中选择第一个实际可行的方向。完整构建说明见
+[`packaging/README.md`](packaging/README.md)。
+
+FastLayer 从 `result.json` 的 `panels.conditioned.directions` 读取候选方向，
+默认返回 256 个单位向量。`no_support.face_indices` 可以为空数组，此时使用
+全零 query mask 正常推理。面向对接方的完整约定见
+[`packaging/FastPose_Type1_交付说明.md`](packaging/FastPose_Type1_交付说明.md)。
+
 ## 训练与评估
 
 生成 query 条件标签：

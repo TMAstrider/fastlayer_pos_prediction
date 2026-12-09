@@ -7,6 +7,7 @@
 | `query_conditioned.py` | `PointDirectionInteractionScorer` 网络定义 |
 | `query_transformer.py` | 局部 Point Transformer、方向 cross-attention 和 query-aware 分支 |
 | `runtime.py` | checkpoint 加载、输入归一化和单零件候选排序 |
+| `onnx_runtime.py` | ONNX Runtime 输入采样、候选排序和 Windows 运行时接口 |
 | `query_support_scoring.py` | query 标签、硬优先级排序等模型侧规则 |
 
 `runtime.py` 根据 checkpoint 的 `architecture` 字段加载
