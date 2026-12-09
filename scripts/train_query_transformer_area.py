@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from models.query_transformer import LocalPointTransformerQueryScorer
+from models.query_ptv3 import PTv3QueryScorer, UPSTREAM_REVISION
 from tools.train_pointnet_direction_scorer import (
     development_selection_score,
     listwise_softmax_loss,
@@ -141,7 +142,15 @@ def make_area_inputs(
     return point_tensor, direction_tensor, target_tensor
 
 
-def make_model(args: argparse.Namespace) -> LocalPointTransformerQueryScorer:
+def ptv3_config(args: argparse.Namespace) -> dict:
+    return dict(grid_size=args.grid_size, patch_size=args.patch_size,
+                candidate_chunk_size=args.candidate_chunk_size,
+                enable_flash=args.flash_attention)
+
+
+def make_model(args: argparse.Namespace) -> torch.nn.Module:
+    if args.architecture == "ptv3":
+        return PTv3QueryScorer(**ptv3_config(args))
     return LocalPointTransformerQueryScorer(
         point_channels=6,
         hidden_dim=args.hidden_dim,
@@ -207,6 +216,11 @@ def main() -> None:
         default="point_transformer_local_4096_922_10_100_2026-12-08",
     )
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--architecture", choices=["point_transformer", "ptv3"],
+                        default="point_transformer")
+    parser.add_argument("--grid-size", type=float, default=0.018)
+    parser.add_argument("--patch-size", type=int, default=64)
+    parser.add_argument("--flash-attention", action="store_true")
     parser.add_argument("--batch-shapes", type=int, default=4)
     parser.add_argument("--point-count", type=int, default=4096)
     parser.add_argument("--hidden-dim", type=int, default=128)
@@ -310,9 +324,11 @@ def main() -> None:
         "direction_hidden_dim": args.direction_hidden_dim,
         "dropout": args.dropout,
     }
+    if args.architecture == "ptv3":
+        model_config = ptv3_config(args)
     config = {
         "name": args.name,
-        "architecture": "point_transformer",
+        "architecture": args.architecture,
         "fit_dir": str(fit_dir),
         "dev_dir": str(dev_dir),
         "test_dir": str(test_dir),
@@ -343,6 +359,9 @@ def main() -> None:
         "amp_dtype": "bf16" if use_bfloat16 else None,
         "parameters": parameter_count,
     }
+    if args.architecture == "ptv3":
+        config["upstream_revision"] = UPSTREAM_REVISION
+    (run_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.learning_rate,
@@ -494,6 +513,7 @@ def main() -> None:
             "elapsed_seconds": time.monotonic() - started,
         }
         history.append(row)
+        (run_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
         if current_score > best_score:
             best_score = current_score
             best_epoch = epoch
@@ -501,6 +521,8 @@ def main() -> None:
                 key: value.detach().cpu().clone()
                 for key, value in model.state_dict().items()
             }
+            torch.save({"model_state_dict": best_state, "best_epoch": best_epoch, "config": config},
+                       run_dir / "best_model.pt")
             stale = 0
         else:
             stale += 1
@@ -550,7 +572,7 @@ def main() -> None:
             "target": "45-degree projected support area",
         },
         "model": {
-            "architecture": "point_transformer",
+            "architecture": args.architecture,
             "parameters": parameter_count,
             "model_config": model_config,
         },

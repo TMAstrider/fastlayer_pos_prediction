@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from models.query_ptv3 import PTv3QueryScorer
+
 try:
     from models.query_conditioned import PointDirectionInteractionScorer
     from models.query_transformer import LocalPointTransformerQueryScorer
@@ -240,7 +242,7 @@ def make_query_inputs(
 
 
 def forward_conditioned_grouped(
-    model: PointDirectionInteractionScorer | LocalPointTransformerQueryScorer,
+    model: PointDirectionInteractionScorer | LocalPointTransformerQueryScorer | PTv3QueryScorer,
     points: torch.Tensor,
     directions: torch.Tensor,
     query_masks: torch.Tensor,
@@ -660,7 +662,10 @@ def main() -> None:
             "dropout": 0.1,
         }
     architecture = str(config.get("architecture", "point_direction"))
-    if architecture == "point_transformer":
+    if architecture == "ptv3":
+        model = PTv3QueryScorer(**config["model_config"], enable_query_head=True,
+                                query_hidden_dim=args.query_hidden_dim).to(device)
+    elif architecture == "point_transformer":
         transformer_config = config.get("model_config", config)
         model = LocalPointTransformerQueryScorer(
             point_channels=int(transformer_config["point_channels"]),
@@ -700,7 +705,7 @@ def main() -> None:
         unexpected = list(incompatible.unexpected_keys)
         missing = [
             key for key in incompatible.missing_keys
-            if not key.startswith("query_head.")
+            if not key.startswith(("query_head.", "query_readout."))
         ]
         if unexpected or missing:
             raise RuntimeError(
@@ -714,6 +719,8 @@ def main() -> None:
             "query_attention.",
             "query_attention_norm.",
         )
+    elif architecture == "ptv3":
+        trainable_prefixes = ("query_head.", "query_readout.")
     else:
         trainable_prefixes = ("query_head.",)
     trainable_parameters = []
@@ -988,7 +995,7 @@ def main() -> None:
                 }
             }
             if architecture == "point_transformer"
-            else {
+            else config["model_config"] if architecture == "ptv3" else {
                 "point_channels": 6,
                 "interaction_point_dim": int(config["interaction_point_dim"]),
                 "interaction_hidden_dim": int(

@@ -15,17 +15,19 @@ try:
     from models.query_conditioned import PointDirectionInteractionScorer
     from models.query_transformer import LocalPointTransformerQueryScorer
     from models.query_support_scoring import hard_priority_ranking
+    from models.query_ptv3 import PTv3QueryScorer
 except ModuleNotFoundError:  # pragma: no cover - direct script imports
     from query_conditioned import PointDirectionInteractionScorer
     from query_transformer import LocalPointTransformerQueryScorer
     from query_support_scoring import hard_priority_ranking
+    from query_ptv3 import PTv3QueryScorer
 
 
 def load_query_model(
     checkpoint_path: Path,
     device: torch.device,
 ) -> tuple[
-    PointDirectionInteractionScorer | LocalPointTransformerQueryScorer,
+    PointDirectionInteractionScorer | LocalPointTransformerQueryScorer | PTv3QueryScorer,
     dict[str, Any],
 ]:
     """Load the query-conditioned checkpoint for inference or evaluation."""
@@ -42,7 +44,10 @@ def load_query_model(
             "scripts/train_query_conditioned.py"
         )
     architecture = str(config.get("architecture", "point_direction"))
-    if architecture == "point_transformer":
+    if architecture == "ptv3":
+        model = PTv3QueryScorer(**model_config, enable_query_head=True,
+                                query_hidden_dim=int(config["query_hidden_dim"])).to(device)
+    elif architecture == "point_transformer":
         model = LocalPointTransformerQueryScorer(
             point_channels=int(model_config["point_channels"]),
             hidden_dim=int(model_config["hidden_dim"]),

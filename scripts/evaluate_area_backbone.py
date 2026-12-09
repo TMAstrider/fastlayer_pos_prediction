@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from models.query_conditioned import PointDirectionInteractionScorer
+from models.query_ptv3 import PTv3QueryScorer
 from models.query_transformer import LocalPointTransformerQueryScorer
 from scripts.train_query_transformer_area import (
     discover_parts,
@@ -36,7 +37,9 @@ def load_area_model(
     config = checkpoint["config"]
     architecture = str(config.get("architecture", "point_direction"))
     model_config = config.get("model_config", config)
-    if architecture == "point_transformer":
+    if architecture == "ptv3":
+        model = PTv3QueryScorer(**model_config).to(device)
+    elif architecture == "point_transformer":
         model = LocalPointTransformerQueryScorer(
             point_channels=int(model_config["point_channels"]),
             hidden_dim=int(model_config["hidden_dim"]),
