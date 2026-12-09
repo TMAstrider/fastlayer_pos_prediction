@@ -300,6 +300,18 @@ python scripts/evaluate_query_ensemble.py \
   --output reports/query_head_ensemble_8192_test_2026-12-10.json
 ```
 
+如果同一个零件的不同保护区域需要不同的面积排序，可以在冻结原几何编码和 query head 的情况下训练条件面积 head：
+
+```bash
+python scripts/train_query_area_head.py \
+  --fit-dir labels/query_support_fast_source_only_932_100_ptv3_8192/fit \
+  --dev-dir labels/query_support_fast_source_only_932_100_ptv3_8192/dev \
+  --init-checkpoint runs/query_head_pairwise_8192_922_10_100_v1_2026-12-10/query_head_model.pt \
+  --name query_area_head_8192_922_10_100_v1_2026-12-10
+```
+
+该 head 是实验性选项；默认推荐仍使用 query 可行性优先的冻结面积 head。实验对比见 `reports/query_area_head_2026-12-10.md`。
+
 运行 query mask 消融：
 
 ```bash

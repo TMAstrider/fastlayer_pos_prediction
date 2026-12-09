@@ -13,6 +13,7 @@
 | `train_multistage_query_scorer.py` | 从方向交互 MLP 初始化，多阶段注入方向并联合训练面积排序与 query 可行性 |
 | `evaluate_query_conditioned.py` | 评估完整条件推荐器 |
 | `evaluate_query_ensemble.py` | 评估多个 query head 的概率集成 |
+| `train_query_area_head.py` | 在冻结几何和 query head 上训练 query-conditioned 面积 head |
 | `evaluate_query_mask_ablation.py` | 对比 query mask 和 zero mask |
 | `benchmark_query_inference.py` | 测量单零件完整 query 推理延迟和峰值显存 |
 | `run_query_preview.py` | 单零件推理和三联图 |
