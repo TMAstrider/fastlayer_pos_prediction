@@ -52,10 +52,6 @@ artifacts\fastpose_windows\
   Models\FastPose_Type1.onnx
 ```
 
-The repository also contains
-`.github/workflows/build-fastpose-windows.yml`. Pushing the repository and
-running that workflow produces the same two files as downloadable artifacts.
-
 ## 3. Integration command
 
 ```powershell
