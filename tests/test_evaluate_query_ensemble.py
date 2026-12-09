@@ -1,0 +1,40 @@
+import unittest
+
+import numpy as np
+
+from scripts.evaluate_query_ensemble import (
+    probability_aggregates,
+    query_point_count_bin,
+)
+
+
+class QueryEnsembleEvaluationTests(unittest.TestCase):
+    def test_probability_aggregates_preserve_models_and_combine_candidates(self):
+        first = np.asarray([[0.1, 0.9], [0.3, 0.7]])
+        second = np.asarray([[0.5, 0.2], [0.7, 0.1]])
+
+        result = probability_aggregates({"first": first, "second": second})
+
+        np.testing.assert_array_equal(result["first"], first)
+        np.testing.assert_array_equal(result["second"], second)
+        np.testing.assert_allclose(result["mean"], [[0.3, 0.55], [0.5, 0.4]])
+        np.testing.assert_allclose(result["max"], [[0.5, 0.9], [0.7, 0.7]])
+        np.testing.assert_allclose(result["min"], [[0.1, 0.2], [0.3, 0.1]])
+
+    def test_probability_aggregates_reject_mismatched_shapes(self):
+        with self.assertRaisesRegex(ValueError, "equal shape"):
+            probability_aggregates({
+                "first": np.zeros((1, 2)),
+                "second": np.zeros((1, 3)),
+            })
+
+    def test_query_point_count_bins_are_stable_at_boundaries(self):
+        self.assertEqual(query_point_count_bin(16), "16_31")
+        self.assertEqual(query_point_count_bin(31), "16_31")
+        self.assertEqual(query_point_count_bin(32), "32_127")
+        self.assertEqual(query_point_count_bin(127), "32_127")
+        self.assertEqual(query_point_count_bin(128), "128_plus")
+
+
+if __name__ == "__main__":
+    unittest.main()

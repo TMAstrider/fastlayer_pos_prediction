@@ -44,6 +44,7 @@ def load_query_model(
             "scripts/train_query_conditioned.py"
         )
     architecture = str(config.get("architecture", "point_direction"))
+    state_dict = checkpoint["model_state_dict"]
     if architecture == "ptv3":
         model = PTv3QueryScorer(**model_config, enable_query_head=True,
                                 query_hidden_dim=int(config["query_hidden_dim"])).to(device)
@@ -64,6 +65,29 @@ def load_query_model(
     elif architecture in {
         "point_direction", "pointnet_point_direction", "point_direction_multistage"
     }:
+        # Older experimental runs wrote the requested query flags before the
+        # point-direction constructor received them. Infer the actual feature
+        # layout from the first query-head layer so those checkpoints remain
+        # evaluable and cannot be mistaken for a different model.
+        query_weight = state_dict.get("query_head.0.weight")
+        pool = bool(model_config.get("query_point_pool", False))
+        angle_feature = bool(model_config.get("query_support_angle_feature", pool))
+        if query_weight is not None:
+            base_dim = int(model_config["direction_hidden_dim"]) + 2 * int(
+                model_config["interaction_hidden_dim"]
+            )
+            width = int(query_weight.shape[1]) - base_dim
+            pool_dim = int(model_config["interaction_hidden_dim"])
+            if width == 12:
+                pool, angle_feature = False, False
+            elif width == 13:
+                pool, angle_feature = False, True
+            elif width == 12 + pool_dim:
+                pool, angle_feature = True, False
+            elif width == 13 + pool_dim:
+                pool, angle_feature = True, True
+            else:
+                raise ValueError(f"cannot infer query feature layout from width {width}")
         model = PointDirectionInteractionScorer(
             point_channels=int(model_config["point_channels"]),
             point_embedding_dim=int(model_config["interaction_point_dim"]),
@@ -74,11 +98,15 @@ def load_query_model(
             enable_query_head=True,
             query_hidden_dim=int(config.get("query_hidden_dim", 64)),
             conditioning_stages=int(model_config.get("conditioning_stages", 1)),
-            query_point_pool=bool(model_config.get("query_point_pool", False)),
+            query_point_pool=pool,
+            query_support_angle_deg=float(model_config.get("query_support_angle_deg", 45.0)),
+            query_support_angle_feature=bool(
+                angle_feature
+            ),
         ).to(device)
     else:
         raise ValueError(f"unsupported query model architecture: {architecture}")
-    model.load_state_dict(checkpoint["model_state_dict"])
+    model.load_state_dict(state_dict)
     model.eval()
     return model, config
 

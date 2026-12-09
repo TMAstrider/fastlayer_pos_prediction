@@ -152,6 +152,29 @@ def discover_label_paths(directory: Path) -> list[Path]:
     return paths
 
 
+def query_feasibility_pairwise_loss(
+    violation_logits: torch.Tensor,
+    violation_targets: torch.Tensor,
+    margin: float = 0.0,
+) -> torch.Tensor:
+    """Rank every known violating direction behind feasible directions."""
+    if violation_logits.shape != violation_targets.shape:
+        raise ValueError("query logits and targets must have equal shape")
+    feasible = violation_targets < 0.5
+    violating = ~feasible
+    pair_mask = feasible.unsqueeze(2) & violating.unsqueeze(1)
+    if not bool(pair_mask.any()):
+        return violation_logits.sum() * 0.0
+    # Larger logits mean more likely to violate. Each pair therefore prefers
+    # the violating candidate's logit to exceed the feasible candidate's logit.
+    pairwise = F.softplus(
+        margin
+        + violation_logits.unsqueeze(2)
+        - violation_logits.unsqueeze(1)
+    )
+    return pairwise.masked_select(pair_mask).mean()
+
+
 def make_query_inputs(
     parts: list[dict[str, Any]],
     examples: list[tuple[int, int]],
@@ -574,7 +597,17 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--query-hidden-dim", type=int, default=64)
+    parser.add_argument("--query-point-pool", action="store_true")
+    parser.add_argument("--query-support-angle-deg", type=float, default=45.0)
+    parser.add_argument("--query-support-angle-feature", action="store_true")
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--pairwise-weight",
+        type=float,
+        default=0.5,
+        help="weight for ranking feasible directions ahead of violating ones",
+    )
+    parser.add_argument("--pairwise-margin", type=float, default=0.5)
     parser.add_argument(
         "--positive-class-weight",
         default="auto",
@@ -602,6 +635,9 @@ def main() -> None:
         or args.epochs < 1
         or args.patience < 1
         or args.query_hidden_dim < 1
+        or args.pairwise_weight < 0
+        or args.pairwise_margin < 0
+        or not 0.0 < args.query_support_angle_deg < 90.0
     ):
         parser.error("dimensions and training counts must be positive")
     if args.threshold < 0 or args.threshold > 1:
@@ -711,6 +747,9 @@ def main() -> None:
             dropout=float(config["dropout"]),
             enable_query_head=True,
             query_hidden_dim=args.query_hidden_dim,
+            query_point_pool=args.query_point_pool,
+            query_support_angle_deg=args.query_support_angle_deg,
+            query_support_angle_feature=args.query_support_angle_feature,
         ).to(device)
     else:
         raise ValueError(f"unsupported area architecture: {architecture}")
@@ -809,6 +848,7 @@ def main() -> None:
 
     history = []
     best_loss = math.inf
+    best_selection = None
     best_epoch = 0
     best_state = None
     stale = 0
@@ -855,6 +895,10 @@ def main() -> None:
                     targets,
                     pos_weight=positive_weight_tensor,
                 )
+                pairwise_loss = query_feasibility_pairwise_loss(
+                    logits, targets, args.pairwise_margin
+                )
+                loss = loss + args.pairwise_weight * pairwise_loss
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(
@@ -936,6 +980,12 @@ def main() -> None:
                 - (1 - target) * torch.log1p(-clipped)
             ).mean().item())
         validation_loss = float(np.mean(validation_loss_values))
+        selection = (
+            float(validation_complete["top5_condition_oracle_coverage_rate"] or 0.0),
+            float(validation_complete["top1_exact_verified_feasible_rate"] or 0.0),
+            float(validation_complete["top5_conditional_within_10pct_rate"] or 0.0),
+            -validation_loss,
+        )
         row = {
             "epoch": epoch,
             "train_loss": total_loss,
@@ -958,6 +1008,8 @@ def main() -> None:
         )
         if validation_loss < best_loss:
             best_loss = validation_loss
+        if best_selection is None or selection > best_selection:
+            best_selection = selection
             best_epoch = epoch
             best_state = {
                 name: value.detach().cpu().clone()
@@ -986,7 +1038,12 @@ def main() -> None:
         "point_count": args.point_count,
         "direction_count": len(train_parts[0]["directions"]),
         "query_hidden_dim": args.query_hidden_dim,
+        "query_point_pool": args.query_point_pool,
+        "query_support_angle_deg": args.query_support_angle_deg,
+        "query_support_angle_feature": args.query_support_angle_feature,
         "threshold": args.threshold,
+        "pairwise_weight": args.pairwise_weight,
+        "pairwise_margin": args.pairwise_margin,
         "positive_class_weight": positive_class_weight,
         "train_positive_direction_count": train_positive_count,
         "train_negative_direction_count": train_negative_count,
@@ -1021,6 +1078,9 @@ def main() -> None:
                 "direction_hidden_dim": int(config["direction_hidden_dim"]),
                 "candidate_chunk_size": int(config["candidate_chunk_size"]),
                 "dropout": float(config["dropout"]),
+                "query_point_pool": args.query_point_pool,
+                "query_support_angle_deg": args.query_support_angle_deg,
+                "query_support_angle_feature": args.query_support_angle_feature,
             }
         ),
     }

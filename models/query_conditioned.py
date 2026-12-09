@@ -23,6 +23,8 @@ class PointDirectionInteractionScorer(nn.Module):
         query_hidden_dim: int = 64,
         conditioning_stages: int = 1,
         query_point_pool: bool = False,
+        query_support_angle_deg: float = 45.0,
+        query_support_angle_feature: bool = False,
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -38,6 +40,10 @@ class PointDirectionInteractionScorer(nn.Module):
         self.candidate_chunk_size = candidate_chunk_size
         self.conditioning_stages = int(conditioning_stages)
         self.query_point_pool = query_point_pool
+        self.query_support_angle_feature = query_support_angle_feature
+        if not 0.0 < query_support_angle_deg < 90.0:
+            raise ValueError("query support angle must be between zero and 90 degrees")
+        self.query_support_angle_deg = float(query_support_angle_deg)
         self.point_mlp = nn.Sequential(
             nn.Conv1d(point_channels, 64, 1, bias=False),
             nn.BatchNorm1d(64),
@@ -123,7 +129,11 @@ class PointDirectionInteractionScorer(nn.Module):
             if enable_history_head
             else None
         )
-        query_feature_dim = 12 + (interaction_hidden_dim if query_point_pool else 0)
+        query_feature_dim = (
+            12
+            + int(query_support_angle_feature)
+            + (interaction_hidden_dim if query_point_pool else 0)
+        )
         self.query_head = (
             nn.Sequential(
                 nn.Linear(
@@ -398,6 +408,18 @@ class PointDirectionInteractionScorer(nn.Module):
             downward_fraction = (
                 F.relu(-normal_dot) * mask[:, None, :]
             ).sum(dim=2) / count
+            if self.query_support_angle_feature:
+                support_cosine = torch.cos(
+                    torch.as_tensor(
+                        self.query_support_angle_deg * torch.pi / 180.0,
+                        dtype=points.dtype,
+                        device=points.device,
+                    )
+                )
+                support_fraction = (
+                    (normal_dot <= -support_cosine).to(points.dtype)
+                    * mask[:, None, :]
+                ).sum(dim=2) / count
             centroid_dot = torch.einsum(
                 "bd,bud->bu",
                 query_centroid,
@@ -409,7 +431,7 @@ class PointDirectionInteractionScorer(nn.Module):
                 chunk_directions,
             )
             chunk_count = chunk_directions.shape[1]
-            features.append(torch.cat([
+            feature_parts = [
                 fraction[:, None, :].expand(-1, chunk_count, -1),
                 height_mean[:, :, None],
                 height_std[:, :, None],
@@ -420,7 +442,10 @@ class PointDirectionInteractionScorer(nn.Module):
                 centroid_dot[:, :, None],
                 query_normal_dot[:, :, None],
                 query_normal_dot.abs()[:, :, None],
-            ], dim=-1))
+            ]
+            if self.query_support_angle_feature:
+                feature_parts.insert(7, support_fraction[:, :, None])
+            features.append(torch.cat(feature_parts, dim=-1))
         return torch.cat(features, dim=1)
 
     def forward_conditioned(
