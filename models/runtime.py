@@ -70,6 +70,10 @@ def load_query_model(
         # layout from the first query-head layer so those checkpoints remain
         # evaluable and cannot be mistaken for a different model.
         query_weight = state_dict.get("query_head.0.weight")
+        query_area_enabled = bool(
+            model_config.get("enable_query_area_head", False)
+            or "query_area_head.0.weight" in state_dict
+        )
         pool = bool(model_config.get("query_point_pool", False))
         angle_feature = bool(model_config.get("query_support_angle_feature", pool))
         if query_weight is not None:
@@ -103,6 +107,8 @@ def load_query_model(
             query_support_angle_feature=bool(
                 angle_feature
             ),
+            enable_query_area_head=query_area_enabled,
+            query_area_hidden_dim=int(config.get("query_area_hidden_dim", 64)),
         ).to(device)
     else:
         raise ValueError(f"unsupported query model architecture: {architecture}")
@@ -191,6 +197,7 @@ class QueryCheckpointRuntime:
         top_k: int = 10,
         threshold: float | None = None,
         allow_empty_query: bool = False,
+        feasible_probability_weight: float = 0.0,
     ) -> dict[str, Any]:
         """Return ranked candidates; geometry verification remains external."""
         if top_k < 1:
@@ -198,22 +205,34 @@ class QueryCheckpointRuntime:
         threshold_value = self.threshold if threshold is None else float(threshold)
         if not 0.0 <= threshold_value <= 1.0:
             raise ValueError("threshold must be between zero and one")
+        if feasible_probability_weight < 0:
+            raise ValueError("feasible probability weight must be nonnegative")
         point_tensor, direction_tensor, mask_tensor = self._prepare_inputs(
             points, normals, query_mask, allow_empty_query
         )
-        areas, logits = self.model.forward_conditioned(
-            point_tensor, direction_tensor, mask_tensor
-        )
+        if getattr(self.model, "query_area_head", None) is not None:
+            _, logits, areas = self.model.forward_conditioned_with_query_area(
+                point_tensor, direction_tensor, mask_tensor
+            )
+        else:
+            areas, logits = self.model.forward_conditioned(
+                point_tensor, direction_tensor, mask_tensor
+            )
         probabilities = torch.sigmoid(logits)[0].cpu().numpy().astype(np.float64)
         # The trained score is higher for lower support area.  Convert it to a
         # lower-is-better cost for the shared hard-priority ranker.
         costs = (-areas[0]).cpu().numpy().astype(np.float64)
         ranking = hard_priority_ranking(
-            costs, probabilities, violation_threshold=threshold_value, limit=top_k
+            costs,
+            probabilities,
+            violation_threshold=threshold_value,
+            limit=top_k,
+            feasible_probability_weight=feasible_probability_weight,
         )
         ranked = ranking["ranked_indices"]
         return {
             "threshold": threshold_value,
+            "feasible_probability_weight": float(feasible_probability_weight),
             "has_predicted_feasible": bool(ranking["has_feasible"]),
             "directions": self.directions[ranked].tolist(),
             "direction_indices": ranked.tolist(),

@@ -28,6 +28,19 @@ class QueryEnsembleEvaluationTests(unittest.TestCase):
                 "second": np.zeros((1, 3)),
             })
 
+    def test_probability_aggregates_can_select_a_subset_without_area_model(self):
+        predictions = {
+            "area": np.asarray([[0.2, 0.8]]),
+            "query_a": np.asarray([[0.1, 0.9]]),
+            "query_b": np.asarray([[0.3, 0.7]]),
+        }
+        selected = probability_aggregates({
+            name: predictions[name] for name in ("query_a", "query_b")
+        })
+
+        self.assertNotIn("area", selected)
+        np.testing.assert_allclose(selected["mean"], [[0.2, 0.8]])
+
     def test_query_point_count_bins_are_stable_at_boundaries(self):
         self.assertEqual(query_point_count_bin(16), "16_31")
         self.assertEqual(query_point_count_bin(31), "16_31")

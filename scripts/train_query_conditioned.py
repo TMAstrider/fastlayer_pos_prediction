@@ -375,6 +375,7 @@ def query_metrics(
     threshold: float,
     area_costs: list[np.ndarray] | None = None,
     evaluation_areas: list[np.ndarray] | None = None,
+    feasible_probability_weight: float = 0.0,
 ) -> dict[str, float | int | None]:
     """Evaluate query feasibility and hard-priority recommendation quality.
 
@@ -446,6 +447,7 @@ def query_metrics(
             costs,
             probability,
             violation_threshold=threshold,
+            feasible_probability_weight=feasible_probability_weight,
         )
         if not ranking["has_feasible"]:
             predicted_no_feasible_count += 1

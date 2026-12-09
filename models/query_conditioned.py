@@ -25,6 +25,8 @@ class PointDirectionInteractionScorer(nn.Module):
         query_point_pool: bool = False,
         query_support_angle_deg: float = 45.0,
         query_support_angle_feature: bool = False,
+        enable_query_area_head: bool = False,
+        query_area_hidden_dim: int = 64,
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -34,12 +36,14 @@ class PointDirectionInteractionScorer(nn.Module):
             or candidate_chunk_size < 1
             or history_hidden_dim < 1
             or query_hidden_dim < 1
+            or query_area_hidden_dim < 1
             or conditioning_stages < 1
         ):
             raise ValueError("Direction, chunk and head dimensions must be positive")
         self.candidate_chunk_size = candidate_chunk_size
         self.conditioning_stages = int(conditioning_stages)
         self.query_point_pool = query_point_pool
+        self.query_area_hidden_dim = int(query_area_hidden_dim)
         self.query_support_angle_feature = query_support_angle_feature
         if not 0.0 < query_support_angle_deg < 90.0:
             raise ValueError("query support angle must be between zero and 90 degrees")
@@ -118,6 +122,7 @@ class PointDirectionInteractionScorer(nn.Module):
         representation_dim = (
             direction_hidden_dim + 2 * interaction_hidden_dim
         )
+        self.representation_dim = representation_dim
         self.history_head = (
             nn.Sequential(
                 nn.Linear(representation_dim + 3, history_hidden_dim),
@@ -134,6 +139,7 @@ class PointDirectionInteractionScorer(nn.Module):
             + int(query_support_angle_feature)
             + (interaction_hidden_dim if query_point_pool else 0)
         )
+        self.query_feature_dim = query_feature_dim
         self.query_head = (
             nn.Sequential(
                 nn.Linear(
@@ -147,6 +153,23 @@ class PointDirectionInteractionScorer(nn.Module):
             )
             if enable_query_head
             else None
+        )
+        self.query_area_head = (
+            self._make_query_head(query_area_hidden_dim)
+            if enable_query_area_head
+            else None
+        )
+
+    def _make_query_head(self, hidden_dim: int) -> nn.Sequential:
+        return nn.Sequential(
+            nn.Linear(
+                self.representation_dim + self.query_feature_dim,
+                hidden_dim,
+            ),
+            nn.SiLU(inplace=True),
+            nn.LayerNorm(hidden_dim),
+            nn.Dropout(0.1),
+            nn.Linear(hidden_dim, 1),
         )
 
     def _direction_representations(
@@ -164,7 +187,7 @@ class PointDirectionInteractionScorer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         mask = None
         if query_masks is not None:
-            mask = query_masks.reshape(points.shape[:2]).to(points.dtype).clamp(0, 1)
+            mask = query_masks.reshape(-1, points.shape[1]).to(points.dtype).clamp(0, 1)
             mask = mask / mask.sum(dim=1, keepdim=True).clamp_min(1e-6)
         query_pool = []
         direction_count = directions.shape[1]
@@ -259,7 +282,13 @@ class PointDirectionInteractionScorer(nn.Module):
             )
             maximum = conditioned.amax(dim=2)
             if mask is not None:
-                query_pool.append(torch.einsum("bunh,bn->buh", conditioned, mask))
+                if conditioned.shape[0] == 1 and mask.shape[0] != 1:
+                    # One part with several query masks.
+                    query_pool.append(torch.einsum("bunh,qn->quh", conditioned, mask))
+                else:
+                    # Ordinary batched evaluation: keep each part paired with
+                    # its own query mask.
+                    query_pool.append(torch.einsum("bunh,bn->buh", conditioned, mask))
             representations.append(torch.cat(
                 [
                     direction_embedding,
@@ -476,3 +505,95 @@ class PointDirectionInteractionScorer(nn.Module):
             torch.cat([representations, query_features], dim=-1)
         ).squeeze(-1)
         return area_scores, violation_logits
+
+    def forward_conditioned_with_query_area(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return global area, query violation, and query-conditioned area scores."""
+        if self.query_area_head is None:
+            raise RuntimeError("Query area head was not enabled")
+        if candidate_features.shape[-1] != 3:
+            raise ValueError(
+                "Point-direction interaction accepts direction XYZ only"
+            )
+        query_features = self._query_direction_features(
+            points,
+            candidate_features[:, :, :3],
+            query_masks,
+        )
+        representations, pooled = self._encode_directions(
+            points,
+            candidate_features,
+            query_masks if self.query_point_pool else None,
+        )
+        global_area_scores = self.score_head(representations).squeeze(-1)
+        if pooled is not None:
+            query_features = torch.cat((query_features, pooled), dim=-1)
+        query_input = torch.cat([representations, query_features], dim=-1)
+        violation_logits = (
+            self.query_head(query_input).squeeze(-1)
+            if self.query_head is not None
+            else torch.zeros_like(global_area_scores)
+        )
+        query_area_scores = self.query_area_head(query_input).squeeze(-1)
+        return global_area_scores, violation_logits, query_area_scores
+
+    def forward_conditioned_queries(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate several queries for one part while sharing its geometry encoding.
+
+        ``points`` and ``candidate_features`` have batch size one.  The first
+        dimension of ``query_masks`` is the number of queries attached to that
+        same part.  This avoids recomputing the point MLP and direction
+        representations for every protected region.
+        """
+        if self.query_area_head is None:
+            raise RuntimeError("Query area head was not enabled")
+        if points.shape[0] != 1 or candidate_features.shape[0] != 1:
+            raise ValueError("grouped query evaluation expects one part")
+        if query_masks.ndim == 2:
+            query_masks = query_masks[:, :, None]
+        if query_masks.ndim != 3 or query_masks.shape[1] != points.shape[1]:
+            raise ValueError("query_masks must have shape [queries, points, 1]")
+        directions = candidate_features[:, :, :3]
+        representations = self._direction_representations(points, directions)
+        query_count = query_masks.shape[0]
+        query_points = points.expand(query_count, -1, -1)
+        query_directions = directions.expand(query_count, -1, -1)
+        query_features = self._query_direction_features(
+            query_points,
+            query_directions,
+            query_masks,
+        )
+        if self.query_point_pool:
+            _, pooled = self._encode_directions(
+                points,
+                directions,
+                query_masks,
+            )
+            if pooled is None:
+                raise RuntimeError("query point pooling did not produce features")
+            query_features = torch.cat((query_features, pooled), dim=-1)
+        query_input = torch.cat(
+            [representations.expand(query_count, -1, -1), query_features],
+            dim=-1,
+        )
+        global_area_scores = self.score_head(representations).squeeze(-1)
+        violation_logits = (
+            self.query_head(query_input).squeeze(-1)
+            if self.query_head is not None
+            else torch.zeros_like(query_input[..., 0])
+        )
+        query_area_scores = self.query_area_head(query_input).squeeze(-1)
+        return (
+            global_area_scores.expand(query_count, -1),
+            violation_logits,
+            query_area_scores,
+        )

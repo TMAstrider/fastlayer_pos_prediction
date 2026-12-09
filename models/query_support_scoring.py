@@ -101,6 +101,7 @@ def hard_priority_ranking(
     predicted_violation: np.ndarray,
     violation_threshold: float = 0.5,
     limit: int | None = None,
+    feasible_probability_weight: float = 0.0,
 ) -> dict[str, Any]:
     """Rank predicted-feasible directions before lower-area violations.
 
@@ -120,14 +121,29 @@ def hard_priority_ranking(
         raise ValueError("area and violation arrays must be finite")
     if violation_threshold < 0 or violation_threshold > 1:
         raise ValueError("violation_threshold must be between zero and one")
+    if feasible_probability_weight < 0:
+        raise ValueError("feasible probability weight must be nonnegative")
     if limit is not None and limit < 1:
         raise ValueError("limit must be positive")
 
     feasible = violation_values <= float(violation_threshold)
     feasible_indices = np.flatnonzero(feasible)
     infeasible_indices = np.flatnonzero(~feasible)
+    feasible_costs = area_values[feasible_indices].copy()
+    if feasible_probability_weight and len(feasible_indices):
+        cost_min = feasible_costs.min()
+        cost_max = feasible_costs.max()
+        cost_span = max(float(cost_max - cost_min), 1e-12)
+        # The probability term is only a tie-breaker within predicted
+        # feasible directions. Normalize model costs per candidate set so the
+        # weight has the same meaning across parts with different score scale.
+        feasible_costs = (
+            (feasible_costs - cost_min) / cost_span
+            + float(feasible_probability_weight)
+            * violation_values[feasible_indices]
+        )
     feasible_order = feasible_indices[
-        np.argsort(area_values[feasible_indices], kind="stable")
+        np.argsort(feasible_costs, kind="stable")
     ]
     infeasible_order = infeasible_indices[
         np.lexsort((
