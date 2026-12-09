@@ -351,6 +351,8 @@ def build_query_support_labels(
     max_support_queries: int = 2,
     direction_limit: int | None = None,
     label_mode: str = "support_contact",
+    resample_point_count: int | None = None,
+    resample_seed: int = 0,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Evaluate query violations while reusing area labels and direction order."""
     if (
@@ -391,11 +393,25 @@ def build_query_support_labels(
         raise ValueError("label file contains inconsistent arrays")
 
     vertices, faces = read_mesh(mesh_path)
-    point_face_indices, maximum_surface_distance = map_points_to_faces(
-        vertices,
-        faces,
-        points,
-    )
+    if resample_point_count is None:
+        point_face_indices, maximum_surface_distance = map_points_to_faces(
+            vertices, faces, points
+        )
+    else:
+        _, mesh_normals, mesh_areas = triangle_geometry(vertices, faces)
+        if resample_point_count < 1 or mesh_areas.sum() <= 0:
+            raise ValueError("surface resampling requires positive point count and mesh area")
+        rng = np.random.default_rng(resample_seed)
+        point_face_indices = rng.choice(
+            len(faces), size=resample_point_count, p=mesh_areas / mesh_areas.sum()
+        )
+        triangles = vertices[faces[point_face_indices]]
+        a, b = rng.random((2, resample_point_count, 1))
+        a = np.sqrt(a)
+        points = ((1 - a) * triangles[:, 0] + a * (1 - b) * triangles[:, 1]
+                  + a * b * triangles[:, 2]).astype(np.float32)
+        normals = mesh_normals[point_face_indices].astype(np.float32)
+        maximum_surface_distance = 0.0
     recognized = recognize_features(
         vertices,
         faces,
