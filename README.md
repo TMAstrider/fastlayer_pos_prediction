@@ -257,10 +257,15 @@ python scripts/train_query_conditioned.py \
 从已验证的方向交互 MLP 初始化，多次注入方向条件，并联合训练面积排序与 query 可行性：
 
 ```bash
-python scripts/train_multistage_query_scorer.py \
-  --name pointnet_multistage_joint_query_4096_922_10_100_2026-12-10 \
-  --epochs 30 --patience 8 --batch-examples 4 --device cuda --amp
+for stages in 1 3; do
+  python scripts/train_multistage_query_scorer.py \
+    --conditioning-stages "$stages" \
+    --name "pointnet_joint_pool_${stages}stage_4096_2026-12-10" \
+    --epochs 30 --patience 8 --batch-examples 4 --device cuda --amp
+done
 ```
+
+单次和三次方向注入的留出测试结果及权重位置见[实验报告](reports/pointnet_multistage_query_2026-12-10.md)。
 
 评估 held-out 数据和阈值：
 
