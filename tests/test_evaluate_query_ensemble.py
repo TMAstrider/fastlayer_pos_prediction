@@ -20,6 +20,9 @@ class QueryEnsembleEvaluationTests(unittest.TestCase):
         np.testing.assert_allclose(result["mean"], [[0.3, 0.55], [0.5, 0.4]])
         np.testing.assert_allclose(result["max"], [[0.5, 0.9], [0.7, 0.7]])
         np.testing.assert_allclose(result["min"], [[0.1, 0.2], [0.3, 0.1]])
+        np.testing.assert_allclose(
+            result["mean_without_first"], [[0.5, 0.2], [0.7, 0.1]]
+        )
 
     def test_probability_aggregates_reject_mismatched_shapes(self):
         with self.assertRaisesRegex(ValueError, "equal shape"):

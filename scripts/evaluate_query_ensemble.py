@@ -52,6 +52,15 @@ def probability_aggregates(
         "max": np.max(stacked, axis=0),
         "min": np.min(stacked, axis=0),
     })
+    if len(probability_predictions) >= 2:
+        for excluded_name in probability_predictions:
+            selected = [
+                values for name, values in probability_predictions.items()
+                if name != excluded_name
+            ]
+            result[f"mean_without_{excluded_name}"] = np.mean(
+                selected, axis=0
+            )
     return result
 
 
