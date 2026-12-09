@@ -61,7 +61,9 @@ def load_query_model(
             enable_query_head=True,
             query_hidden_dim=int(config["query_hidden_dim"]),
         ).to(device)
-    elif architecture in {"point_direction", "pointnet_point_direction"}:
+    elif architecture in {
+        "point_direction", "pointnet_point_direction", "point_direction_multistage"
+    }:
         model = PointDirectionInteractionScorer(
             point_channels=int(model_config["point_channels"]),
             point_embedding_dim=int(model_config["interaction_point_dim"]),
@@ -71,6 +73,7 @@ def load_query_model(
             dropout=float(model_config["dropout"]),
             enable_query_head=True,
             query_hidden_dim=int(config["query_hidden_dim"]),
+            conditioning_stages=int(model_config.get("conditioning_stages", 1)),
         ).to(device)
     else:
         raise ValueError(f"unsupported query model architecture: {architecture}")

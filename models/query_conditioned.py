@@ -21,6 +21,7 @@ class PointDirectionInteractionScorer(nn.Module):
         history_hidden_dim: int = 64,
         enable_query_head: bool = False,
         query_hidden_dim: int = 64,
+        conditioning_stages: int = 1,
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -30,9 +31,11 @@ class PointDirectionInteractionScorer(nn.Module):
             or candidate_chunk_size < 1
             or history_hidden_dim < 1
             or query_hidden_dim < 1
+            or conditioning_stages < 1
         ):
             raise ValueError("Direction, chunk and head dimensions must be positive")
         self.candidate_chunk_size = candidate_chunk_size
+        self.conditioning_stages = int(conditioning_stages)
         self.point_mlp = nn.Sequential(
             nn.Conv1d(point_channels, 64, 1, bias=False),
             nn.BatchNorm1d(64),
@@ -73,6 +76,24 @@ class PointDirectionInteractionScorer(nn.Module):
             nn.SiLU(inplace=True),
             nn.LayerNorm(interaction_hidden_dim),
         )
+        self.extra_direction_conditions = nn.ModuleList()
+        self.extra_condition_refines = nn.ModuleList()
+        for _ in range(self.conditioning_stages - 1):
+            direction_film = nn.Linear(
+                direction_hidden_dim, 2 * interaction_hidden_dim
+            )
+            nn.init.zeros_(direction_film.weight)
+            nn.init.zeros_(direction_film.bias)
+            self.extra_direction_conditions.append(direction_film)
+            residual_refine = nn.Sequential(
+                nn.SiLU(inplace=True),
+                nn.LayerNorm(interaction_hidden_dim),
+                nn.Dropout(dropout),
+                nn.Linear(interaction_hidden_dim, interaction_hidden_dim),
+            )
+            nn.init.zeros_(residual_refine[-1].weight)
+            nn.init.zeros_(residual_refine[-1].bias)
+            self.extra_condition_refines.append(residual_refine)
         self.salience_head = nn.Linear(interaction_hidden_dim, 1)
         self.score_head = nn.Sequential(
             nn.Linear(
@@ -194,6 +215,17 @@ class PointDirectionInteractionScorer(nn.Module):
                 + geometry_embedding
             )
             conditioned = self.condition_refine(conditioned)
+            for direction_film, refine in zip(
+                self.extra_direction_conditions,
+                self.extra_condition_refines,
+                strict=True,
+            ):
+                scale, bias = direction_film(direction_embedding).chunk(2, dim=-1)
+                modulated = (
+                    conditioned * (1.0 + scale[:, :, None, :].tanh())
+                    + bias[:, :, None, :]
+                )
+                conditioned = conditioned + refine(modulated)
             salience = self.salience_head(conditioned).squeeze(-1)
             weighted = torch.sum(
                 conditioned

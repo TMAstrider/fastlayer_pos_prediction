@@ -52,7 +52,7 @@ def load_area_model(
             dropout=float(model_config["dropout"]),
             enable_query_head=False,
         ).to(device)
-    elif architecture == "point_direction":
+    elif architecture in {"point_direction", "point_direction_multistage"}:
         model = PointDirectionInteractionScorer(
             point_channels=int(model_config["point_channels"]),
             point_embedding_dim=int(model_config["interaction_point_dim"]),
@@ -63,6 +63,7 @@ def load_area_model(
             candidate_chunk_size=int(model_config["candidate_chunk_size"]),
             dropout=float(model_config["dropout"]),
             enable_query_head=False,
+            conditioning_stages=int(model_config.get("conditioning_stages", 1)),
         ).to(device)
     else:
         raise ValueError(f"unsupported area architecture: {architecture}")

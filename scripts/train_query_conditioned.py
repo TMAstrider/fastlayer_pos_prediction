@@ -684,7 +684,7 @@ def main() -> None:
             enable_query_head=True,
             query_hidden_dim=args.query_hidden_dim,
         ).to(device)
-    elif architecture == "point_direction":
+    elif architecture in {"point_direction", "point_direction_multistage"}:
         model = PointDirectionInteractionScorer(
             point_channels=6,
             point_embedding_dim=int(config["interaction_point_dim"]),
@@ -694,7 +694,11 @@ def main() -> None:
             dropout=float(config["dropout"]),
             enable_query_head=True,
             query_hidden_dim=args.query_hidden_dim,
+            conditioning_stages=int(config.get("conditioning_stages", 1)),
         ).to(device)
+    elif architecture == "point_direction_multistage":
+        trainable_prefixes = ("query_head.", "extra_direction_conditions.",
+                              "extra_condition_refines.", "direction_condition.")
     else:
         raise ValueError(f"unsupported area architecture: {architecture}")
     if checkpoint is not None:
@@ -1004,6 +1008,7 @@ def main() -> None:
                 "direction_hidden_dim": int(config["direction_hidden_dim"]),
                 "candidate_chunk_size": int(config["candidate_chunk_size"]),
                 "dropout": float(config["dropout"]),
+                "conditioning_stages": int(config.get("conditioning_stages", 1)),
             }
         ),
     }
