@@ -5,7 +5,9 @@
 | 脚本 | 作用 |
 |---|---|
 | `build_query_dataset.py` | 构建 query 条件标签 |
-| `train_query_transformer_area.py` | 用固定面积标签训练局部 Point Transformer backbone |
+| `resample_query_dataset.py` | 重采样点云和 query mask，核对原方向、面积和可行性标签 |
+| `smoke_query_ptv3.py` | 用真实 8192 点零件检查 PTv3 CUDA 前向、反向和 query 输出 |
+| `train_query_transformer_area.py` | 用固定面积标签训练局部 Transformer 或官方 PTv3 |
 | `evaluate_area_backbone.py` | 在相同 test 标签上评估旧 PointNet 或 Transformer backbone |
 | `train_query_conditioned.py` | 冻结面积 backbone，训练 query head |
 | `evaluate_query_conditioned.py` | 评估完整条件推荐器 |

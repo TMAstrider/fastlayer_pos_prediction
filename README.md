@@ -309,6 +309,12 @@ python scripts/train_query_transformer_area.py \
 完整结果见
 [Point Transformer 实验报告](reports/query_transformer_source_only_4096_932_100_2026-12-08.md)。
 
+### Point Transformer V3（8192 点实验）
+
+使用官方 PTv3 的五级编码器和四级解码器。方向评分读取解码后的逐点信息；query
+另外读取保护区点，保持「先满足禁区，再按面积排序」的目标。训练环境、命令以及
+产物位置见 [PTv3 实验记录](reports/query_ptv3_8192.md)。
+
 ## 仓库结构
 
 ```text
