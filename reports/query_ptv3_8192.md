@@ -31,3 +31,19 @@ python scripts/evaluate_query_conditioned.py --point-count 8192 --label-dir "$DA
 
 - RTX 4090，PyTorch 2.8/CUDA 12.8；单件 8192 点、256 方向的 BF16 模式 GPU 前向/反向已通过（稀疏卷积为 FP32）。完整模型含 query head 共 46,221,386 个参数。更换 query mask 会改变违规分数，面积分数与独立面积前向一致。
 - 完整训练先运行面积阶段（最多 30 轮，batch size 4），随后训练冻结主干的 query head，再评估 100 个测试零件。实时日志在 `/tmp/fastlayer-ptv3-area.log`、`/tmp/fastlayer-ptv3-query.log`、`/tmp/fastlayer-ptv3-eval.log`。实验目录为 `runs/query_ptv3_area_8192/` 和 `runs/query_ptv3_head_8192/`。
+
+## 面积阶段结果（2026-12-10）
+
+面积模型已在 epoch 21 选出最佳 checkpoint，独立 100 件测试完成。面积 head 推理时间约 26.9 ms/零件。
+
+| 指标 | PointNet，4096 点 | 轻量 Transformer，4096 点 | 官方 PTv3，8192 点 |
+|---|---:|---:|---:|
+| Spearman 中位数 | 0.912 | 0.828 | 0.736 |
+| NDCG@5 中位数 | 0.983 | 0.933 | 0.844 |
+| Top-1 面积比中位数 | 1.20× | 2.12× | 2.80× |
+| Top-5 面积比中位数 | 1.00× | 1.46× | 2.40× |
+| Top-5 在 oracle 10% 内的零件比例 | 88% | 29% | 10% |
+
+因此当前 PTv3 实验还没有达到旧模型的面积排序质量，尤其推荐候选离 oracle 较远。此结果同时改变了 backbone 和点数，不能单独归因于 PTv3 架构；该模型从随机初始化训练，没有用外部预训练权重。
+
+Query head 仍在训练。截至当日晚间已完成 7 个 epoch：验证集方向准确率约 73.5%，可行方向召回率约 52.1%，验证 Top-1 几何复核可行率最高曾到约 67.7%。这些是 10 个开发零件上的中间结果，不是 100 件测试结果；query 训练和最终测试尚未完成。
