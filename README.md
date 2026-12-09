@@ -277,6 +277,29 @@ python scripts/evaluate_query_conditioned.py \
   --include-details
 ```
 
+训练直接优化 query 可行方向的相对排序：
+
+```bash
+python scripts/train_query_conditioned.py \
+  --train-dir labels/query_support_fast_source_only_932_100_v2/fit \
+  --validation-dir labels/query_support_fast_source_only_932_100_v2/dev \
+  --init-model runs/pointnet_point_direction_topk_controlled_4096_922_10_100_2026-11-20/best_model.pt \
+  --name query_head_pairwise_922_10_100 \
+  --pairwise-weight 2.0 --pairwise-margin 0.5
+```
+
+多个 checkpoint 的 query 概率可以用均值、最大值或最小值集成，并额外输出首次几何复核通过的候选排名：
+
+```bash
+python scripts/evaluate_query_ensemble.py \
+  --label-dir labels/query_support_fast_source_only_932_100_ptv3_8192/test \
+  --checkpoint area4096=runs/query_head_fast_source_only_922_10_100_v2_2026-11-25/query_head_model.pt \
+  --checkpoint pairwise4096=runs/query_head_pairwise_feasible_w2_922_10_100_v1_2026-12-10/query_head_model.pt \
+  --checkpoint pairwise8192=runs/query_head_pairwise_8192_922_10_100_v1_2026-12-10/query_head_model.pt \
+  --thresholds 0.3,0.4,0.5 \
+  --output reports/query_head_ensemble_8192_test_2026-12-10.json
+```
+
 运行 query mask 消融：
 
 ```bash
