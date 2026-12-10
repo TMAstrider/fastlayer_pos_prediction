@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Query 条件姿态推荐 · 实验进展 2026-12-10</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+:root{--bg:#0f1419;--card:#171d24;--line:#2a343f;--text:#e6edf3;--dim:#8b98a5;--acc:#4ea1ff;--good:#2ecc71;--warn:#f39c12;--bad:#e74c3c;--purple:#a78bfa}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:40px 24px 80px}
+h1{font-size:26px;margin:0 0 6px}
+h2{font-size:19px;margin:44px 0 14px;padding-left:10px;border-left:3px solid var(--acc)}
+.sub{color:var(--dim);margin-bottom:28px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px 22px;margin-bottom:18px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:26px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.kpi .v{font-size:26px;font-weight:700}
+.kpi .l{color:var(--dim);font-size:12.5px;margin-top:2px}
+.kpi .d{font-size:12px;margin-top:6px}
+.up{color:var(--good)} .down{color:var(--bad)} .mid{color:var(--warn)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right}
+th:first-child,td:first-child{text-align:left}
+thead th{color:var(--dim);font-weight:600;font-size:12px}
+tbody tr:hover{background:#1c242d}
+.best{color:var(--good);font-weight:700}
+.tag{display:inline-block;font-size:11px;padding:1px 8px;border-radius:20px;border:1px solid var(--line);color:var(--dim);margin-left:6px}
+canvas{max-width:100%}
+.chart-box{height:340px;position:relative}
+.note{color:var(--dim);font-size:12.5px;margin-top:10px}
+.flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0 2px}
+.flow .step{background:#1c242d;border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:12.5px}
+.flow .arr{color:var(--dim)}
+code{background:#1c242d;border-radius:4px;padding:1px 6px;font-size:12px}
+ul{margin:8px 0;padding-left:20px} li{margin:4px 0}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+@media(max-width:800px){.two{grid-template-columns:1fr}}
+</style>
+</head>
+<body><div class="wrap">
+<h1>Query 条件姿态推荐 · 实验进展</h1>
+<div class="sub">2026-12-10 · 100 件独立 test / 495 个有解 query · 目标为 45° 合成支撑投影面积（非 Magics 真实支撑）</div>
+
+<div class="kpis">
+<div class="kpi"><div class="v up">98.2%</div><div class="l">Top-5 可行方向覆盖（纯网络，4 模型均值 @0.3）</div><div class="d up">基线 88.5% → +9.7pt</div></div>
+<div class="kpi"><div class="v">47.9%</div><div class="l">Top-5 近 oracle 10%（纯网络最高，pairwise 8192 @0.5）</div><div class="d mid">可行率与近优率存在 trade-off</div></div>
+<div class="kpi"><div class="v up">92.7%</div><div class="l">Top-1 可行（纯网络最高）</div><div class="d up">基线 74.5% → +18.2pt</div></div>
+<div class="kpi"><div class="v up">100% / 90.3%</div><div class="l">候选池 176：池内近优覆盖 / 模型面积 Top-5 近优</div><div class="d">含几何复核，非纯网络口径</div></div>
+</div>
+
+<h2>1. 任务与数据流</h2>
+<div class="card">
+<div class="flow">
+<div class="step">零件 Mesh<br><b>STL</b></div><div class="arr">→</div>
+<div class="step">点云 8192×(XYZ+法向)<br>候选方向 256×3</div><div class="arr">→</div>
+<div class="step">用户 query<br>保护面 → 点 mask 0/1</div><div class="arr">→</div>
+<div class="step">网络（冻结面积 backbone + query head）</div><div class="arr">→</div>
+<div class="step">256 方向 × (面积分, 违规概率)</div><div class="arr">→</div>
+<div class="step">排序 → Top-K 姿态</div>
+</div>
+<ul>
+<li><b>训练标签</b>：45° 角度过滤后的支撑投影面积 + source-only query 违规标签（保护面是否成为支撑源）。</li>
+<li><b>数据划分</b>：922 fit / 10 dev / 100 test，按项目隔离；query 为自动识别的孔/流道内壁、支撑区域等。</li>
+<li><b>网络输入</b>：点云 XYZ+法向、方向 XYZ、query mask；不输入 30°/45°手工几何特征。</li>
+</ul>
+</div>
+
+<h2>2. 实验思路演进</h2>
+<div class="card">
+<table>
+<thead><tr><th>阶段</th><th>关键改动</th><th>验证结论</th></tr></thead>
+<tbody>
+<tr><td>① 早期 MLP / PointNet</td><td style="text-align:left">点云 + 18 维几何特征</td><td style="text-align:left">Spearman 0.94，但依赖手工特征</td></tr>
+<tr><td>② 全局池化基线</td><td style="text-align:left">点云先压成全局向量再拼方向</td><td style="text-align:left">Spearman 0.44，头部位姿差</td></tr>
+<tr><td>③ 逐点方向交互（现主干）</td><td style="text-align:left">方向在池化前 FiLM 调制逐点特征</td><td style="text-align:left" class="best">Spearman 0.87，Top-10 近优 98/100</td></tr>
+<tr><td>④ 加 query head</td><td style="text-align:left">面积 backbone 冻结，新增违规 head</td><td style="text-align:left">具备 query 优先排序，近优率低</td></tr>
+<tr><td>⑤ pairwise 损失</td><td style="text-align:left">可行方向 logit 必须低于违规方向</td><td style="text-align:left">硬约束排序改善</td></tr>
+<tr><td>⑥ 8192 点 + 4 模型集成</td><td style="text-align:left">概率 mean，阈值 0.3</td><td style="text-align:left" class="best">Top-5 可行 98.2%</td></tr>
+<tr><td>⑦ 多次注入 / PTv3 / 新 seed</td><td style="text-align:left">结构对照</td><td style="text-align:left">均未超过 ③-⑥</td></tr>
+<tr><td>⑧ 共享前向加速</td><td style="text-align:left">同零件多 query 共享一次点-方向编码</td><td style="text-align:left">训练 5～7× 加速，输出等价</td></tr>
+<tr><td>⑨ 秩融合提名</td><td style="text-align:left">各模型转候选内秩再加权</td><td style="text-align:left">候选池提名稳定；pool=176 池内近优覆盖 100%</td></tr>
+</tbody></table>
+</div>
+
+<h2>3. 纯网络结果 · 无 query 面积排序</h2>
+<div class="two">
+<div class="card"><div class="chart-box"><canvas id="cArea"></canvas></div><div class="note">面积/oracle 比值，越接近 1 越好（中位数）</div></div>
+<div class="card"><div class="chart-box"><canvas id="cAreaK"></canvas></div><div class="note">Top-K 内面积误差 ≤10% 的零件数（/100）</div></div>
+</div>
+
+<h2>4. 纯网络结果 · Query 条件推荐（test）</h2>
+<div class="two">
+<div class="card"><div class="chart-box"><canvas id="cFeas"></canvas></div><div class="note">有解 query 中 Top-K 含真实可行方向的比例</div></div>
+<div class="card"><div class="chart-box"><canvas id="cNear"></canvas></div><div class="note">Top-5 内同时满足可行且面积 ≤ 条件 oracle 10% 的比例</div></div>
+</div>
+<div class="card">
+<table>
+<thead><tr><th>模型 / 配置</th><th>阈值</th><th>Top-1 可行</th><th>Top-5 可行</th><th>Top-5 近优10%</th><th>违规误放行</th></tr></thead>
+<tbody>
+<tr><td>旧 BCE 4096</td><td>0.5</td><td>74.5%</td><td>88.5%</td><td>31.9%</td><td>10.5%</td></tr>
+<tr><td>pairwise 4096</td><td>0.3</td><td>89.5%</td><td>97.4%</td><td>26.5%</td><td>—</td></tr>
+<tr><td>pairwise 8192 单模型</td><td>0.5</td><td>69.1%</td><td>88.9%</td><td class="best">47.9%</td><td>10.2%</td></tr>
+<tr><td class="best">4 模型均值</td><td>0.3</td><td class="best">92.7%</td><td class="best">98.2%</td><td>29.9%</td><td class="best">2.1%</td></tr>
+<tr><td>4 模型均值</td><td>0.5</td><td>74.7%</td><td>88.9%</td><td>41.6%</td><td>8.5%</td></tr>
+</tbody></table>
+<div class="note">面积阈值只在"预测可行优先"模式中使用；条件排序与候选池实验的 full 结果见 <code>reports/query_pairwise_ensemble_2026-12-10.md</code> 与 <code>reports/query_rank_fusion_verified_selection_2026-12-10.md</code>。</div>
+</div>
+
+<h2>5. 候选池 + 几何复核（可选后处理，非纯网络）</h2>
+<div class="card"><div class="chart-box"><canvas id="cPool"></canvas></div>
+<div class="note">秩融合提名前 N 个候选 → 确定性几何验证 query → 通过者按面积重排。池内"近优覆盖"使用离线几何标签，仅衡量提名覆盖。</div></div>
+<div class="card">
+<table>
+<thead><tr><th>候选池大小</th><th>池内找到可行</th><th>池内含近优方向</th><th>模型面积 Top-5 近优</th><th>平均已验证候选数</th></tr></thead>
+<tbody>
+<tr><td>32</td><td>91.3%</td><td>74.9%</td><td>69.3%</td><td>20.0</td></tr>
+<tr><td>64</td><td>95.6%</td><td>90.3%</td><td>81.2%</td><td>33.1</td></tr>
+<tr><td>96</td><td>97.0%</td><td>94.6%</td><td>85.7%</td><td>44.0</td></tr>
+<tr><td>128</td><td>99.6%</td><td>97.8%</td><td>88.9%</td><td>56.3</td></tr>
+<tr><td>160</td><td>99.8%</td><td>99.6%</td><td>90.1%</td><td>71.4</td></tr>
+<tr><td class="best">176</td><td class="best">100.0%</td><td class="best">100.0%</td><td class="best">90.3%</td><td>79.2</td></tr>
+</tbody></table>
+<div class="note">接入实际支撑引擎后，池内可按真实面积重排，离线上限为 100%（pool≥176）。当前数字仍基于合成代理标签。</div>
+</div>
+
+<h2>6. 结论与下一步</h2>
+<div class="card">
+<ul>
+<li><b>纯网络口径</b>：4 模型均值 @0.3 把 Top-5 可行覆盖做到 <b>98.2%</b>（基线 88.5%），Top-1 从 74.5%→<b>92.7%</b>，违规误放行 10.5%→2.1%。</li>
+<li><b>瓶颈</b>：可行率与近优率不能同时最优——近优率最高 47.9%（单模型 @0.5），此时可行率仅 88.9%。</li>
+<li><b>秩融合（area_rank_weight=1.5，dev 选定）</b>仅用于候选提名：pool=176 时池内可行与近优覆盖均为 100%，模型面积 Top-5 近优 90.3%；直接排序未单独验证。</li>
+<li><b>下一步</b>：接入实际支撑接口做真实复核；纯网络继续提升需要条件排序损失或更大数据规模。</li>
+</ul>
+</div>
+
+<script>
+Chart.defaults.color='#8b98a5';Chart.defaults.borderColor='#2a343f';
+Chart.defaults.font.family='-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+const grid={grid:{color:'#222b35'}};
+new Chart(cArea,{type:'bar',data:{labels:['Top-1','Top-5','Top-10'],datasets:[
+ {label:'全局池化',data:[3.34,2.33,2.10],backgroundColor:'#5a6472'},
+ {label:'逐点方向交互',data:[1.20,1.00,1.00],backgroundColor:'#4ea1ff'}]},
+ options:{...grid,responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{...grid,title:{display:true,text:'面积 / oracle（中位数，越低越好）'}}}}});
+new Chart(cAreaK,{type:'bar',data:{labels:['Top-1','Top-5','Top-10'],datasets:[
+ {label:'全局池化',data:[2,5,15],backgroundColor:'#5a6472'},
+ {label:'逐点方向交互',data:[42,88,98],backgroundColor:'#2ecc71'}]},
+ options:{...grid,responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{...grid,max:100,title:{display:true,text:'≤10% 零件数 / 100'}}}}});
+new Chart(cFeas,{type:'bar',data:{labels:['旧BCE 4096@0.5','pairwise8192@0.5','4模型均值@0.3','4模型均值@0.5'],datasets:[
+ {label:'Top-1 可行',data:[74.5,69.1,92.7,74.7],backgroundColor:'#4ea1ff'},
+ {label:'Top-5 可行',data:[88.5,88.9,98.2,88.9],backgroundColor:'#2ecc71'}]},
+ options:{...grid,responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{...grid,min:50,max:100,title:{display:true,text:'%'}}}}});
+new Chart(cNear,{type:'bar',data:{labels:['旧BCE@0.5','pairwise8192@0.5','4模型均值@0.3','4模型均值@0.5'],datasets:[
+ {label:'Top-5 可行且近优10%',data:[31.9,47.9,29.9,41.6],backgroundColor:'#f39c12'}]},
+ options:{...grid,responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{...grid,min:0,max:60,title:{display:true,text:'%'}}}}});
+new Chart(cPool,{type:'line',data:{labels:['32','48','64','80','96','112','128','160','176'],datasets:[
+ {label:'池内找到可行',data:[91.3,94.1,95.6,96.8,97.0,98.4,99.6,99.8,100],borderColor:'#2ecc71',backgroundColor:'rgba(46,204,113,.15)',fill:true,tension:.3},
+ {label:'池内含近优方向',data:[74.9,85.3,90.3,93.3,94.6,96.4,97.8,99.6,100],borderColor:'#4ea1ff',backgroundColor:'rgba(78,161,255,.15)',fill:true,tension:.3},
+ {label:'模型面积 Top-5 近优',data:[69.3,77.8,81.2,84.4,85.7,87.5,88.9,90.1,90.3],borderColor:'#f39c12',backgroundColor:'transparent',tension:.3}]},
+ options:{...grid,responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{...grid,min:60,max:102,title:{display:true,text:'%'}}}}});
+</script>
+</div></body>
+</html>
