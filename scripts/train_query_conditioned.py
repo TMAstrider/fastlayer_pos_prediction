@@ -274,18 +274,34 @@ def forward_conditioned_grouped(
     """Evaluate many queries while computing each part representation once."""
     if len(part_indices) != points.shape[0]:
         raise ValueError("part indices must match the query batch")
-    if isinstance(model, PointDirectionInteractionScorer) and model.query_point_pool:
-        areas, logits = model.forward_conditioned(points, directions, query_masks)
-        return areas.float(), logits.float()
-    grouped: dict[int, list[int]] = {}
-    for row, part_index in enumerate(part_indices):
-        grouped.setdefault(int(part_index), []).append(row)
     area_scores = torch.empty(
         (points.shape[0], directions.shape[1]),
         dtype=points.dtype,
         device=points.device,
     )
     violation_logits = torch.empty_like(area_scores)
+    if isinstance(model, PointDirectionInteractionScorer) and model.query_point_pool:
+        grouped: dict[int, list[int]] = {}
+        for row, part_index in enumerate(part_indices):
+            grouped.setdefault(int(part_index), []).append(row)
+        for rows in grouped.values():
+            row_indices = torch.as_tensor(
+                rows,
+                dtype=torch.long,
+                device=points.device,
+            )
+            anchor = rows[0]
+            group_areas, group_logits = model.forward_query_batch(
+                points[anchor:anchor + 1],
+                directions[anchor:anchor + 1],
+                query_masks[row_indices],
+            )
+            area_scores[row_indices] = group_areas
+            violation_logits[row_indices] = group_logits
+        return area_scores.float(), violation_logits.float()
+    grouped: dict[int, list[int]] = {}
+    for row, part_index in enumerate(part_indices):
+        grouped.setdefault(int(part_index), []).append(row)
     for rows in grouped.values():
         row_indices = torch.as_tensor(
             rows,

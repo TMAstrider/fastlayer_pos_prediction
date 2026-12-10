@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from scripts.evaluate_query_ensemble import (
+    candidate_pool_metrics,
     probability_aggregates,
     query_point_count_bin,
 )
@@ -50,6 +51,24 @@ class QueryEnsembleEvaluationTests(unittest.TestCase):
         self.assertEqual(query_point_count_bin(32), "32_127")
         self.assertEqual(query_point_count_bin(127), "32_127")
         self.assertEqual(query_point_count_bin(128), "128_plus")
+
+    def test_candidate_pool_metrics_reports_exact_filtering_ceiling(self):
+        parts = [{
+            "feasible": np.asarray([[True, False, True]]),
+            "areas": np.asarray([1.0, 10.0, 1.05]),
+        }]
+        result = candidate_pool_metrics(
+            parts,
+            [(0, 0)],
+            [np.asarray([0.1, 0.2, 0.3])],
+            [np.asarray([0.0, 1.0, 2.0])],
+            threshold=0.5,
+            pool_sizes=[1, 2, 3],
+        )
+        self.assertEqual(result["1"]["pool_feasible_found_rate"], 1.0)
+        self.assertEqual(result["1"]["pool_near_optimal_found_rate"], 1.0)
+        self.assertEqual(result["1"]["predicted_area_top1_near_optimal_rate"], 1.0)
+        self.assertEqual(result["1"]["exact_area_top1_near_optimal_ceiling"], 1.0)
 
 
 if __name__ == "__main__":

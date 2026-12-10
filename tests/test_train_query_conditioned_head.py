@@ -143,6 +143,35 @@ class QueryConditionedTrainingTests(unittest.TestCase):
         self.assertTrue(torch.allclose(actual_areas, expected_areas))
         self.assertTrue(torch.allclose(actual_logits, expected_logits))
 
+    def test_pooled_grouped_queries_share_encoding_and_match_individual_passes(
+        self,
+    ) -> None:
+        torch.manual_seed(29)
+        model = PointDirectionInteractionScorer(
+            point_channels=6,
+            point_embedding_dim=16,
+            interaction_hidden_dim=8,
+            direction_hidden_dim=8,
+            candidate_chunk_size=2,
+            dropout=0.0,
+            enable_query_head=True,
+            query_hidden_dim=8,
+            query_point_pool=True,
+        ).eval()
+        points = torch.randn(2, 7, 6)
+        points[1] = points[0]
+        directions = torch.randn(2, 4, 3)
+        directions[1] = directions[0]
+        masks = torch.zeros(2, 7, 1)
+        masks[0, :2] = 1.0
+        masks[1, 4:] = 1.0
+        expected = model.forward_conditioned(points, directions, masks)
+        actual = forward_conditioned_grouped(
+            model, points, directions, masks, [3, 3]
+        )
+        self.assertTrue(torch.allclose(actual[0], expected[0]))
+        self.assertTrue(torch.allclose(actual[1], expected[1]))
+
     def test_grouped_queries_match_query_area_forward_passes(self) -> None:
         torch.manual_seed(17)
         model = PointDirectionInteractionScorer(

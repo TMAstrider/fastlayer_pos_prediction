@@ -74,6 +74,70 @@ def query_point_count_bin(point_count: int) -> str:
     return "128_plus"
 
 
+def candidate_pool_metrics(
+    parts: list[dict],
+    examples: list[tuple[int, int]],
+    probabilities: list[np.ndarray] | np.ndarray,
+    area_costs: list[np.ndarray] | np.ndarray,
+    threshold: float,
+    pool_sizes: list[int],
+) -> dict[str, dict[str, float | int | None]]:
+    """Evaluate exact query filtering and area re-ranking within candidate pools."""
+    if not pool_sizes or any(size < 1 for size in pool_sizes):
+        raise ValueError("candidate pool sizes must be positive")
+    if not (len(probabilities) == len(area_costs) == len(examples)):
+        raise ValueError("candidate-pool inputs must match the example count")
+    results = {}
+    for pool_size in sorted(set(pool_sizes)):
+        rows = []
+        for row_index, (part_index, query_index) in enumerate(examples):
+            part = parts[part_index]
+            feasible = np.asarray(part["feasible"][query_index], dtype=bool)
+            if not feasible.any():
+                continue
+            geometry_area = np.asarray(part["areas"], dtype=np.float64)
+            costs = np.asarray(area_costs[row_index], dtype=np.float64)
+            probability = np.asarray(probabilities[row_index], dtype=np.float64)
+            ranking = hard_priority_ranking(costs, probability, threshold)
+            pool = ranking["ranked_indices"][:pool_size]
+            oracle_area = float(geometry_area[feasible].min())
+            near_optimal = feasible & (
+                geometry_area <= 1.10 * oracle_area + 1e-9
+            )
+            verified = pool[feasible[pool]]
+            predicted_order = verified[
+                np.argsort(costs[verified], kind="stable")
+            ]
+            exact_order = verified[
+                np.argsort(geometry_area[verified], kind="stable")
+            ]
+            rows.append({
+                "verified": bool(len(verified)),
+                "pool_near": bool(near_optimal[pool].any()),
+                "pred_top1_near": bool(
+                    len(predicted_order) and near_optimal[predicted_order[0]]
+                ),
+                "pred_top5_near": bool(near_optimal[predicted_order[:5]].any()),
+                "exact_top1_near": bool(
+                    len(exact_order) and near_optimal[exact_order[0]]
+                ),
+                "exact_top5_near": bool(near_optimal[exact_order[:5]].any()),
+                "verified_count": int(len(verified)),
+            })
+        count = len(rows)
+        results[str(pool_size)] = {
+            "query_count_with_feasible_direction": count,
+            "pool_feasible_found_rate": float(np.mean([r["verified"] for r in rows])) if count else None,
+            "pool_near_optimal_found_rate": float(np.mean([r["pool_near"] for r in rows])) if count else None,
+            "predicted_area_top1_near_optimal_rate": float(np.mean([r["pred_top1_near"] for r in rows])) if count else None,
+            "predicted_area_top5_near_optimal_rate": float(np.mean([r["pred_top5_near"] for r in rows])) if count else None,
+            "exact_area_top1_near_optimal_ceiling": float(np.mean([r["exact_top1_near"] for r in rows])) if count else None,
+            "exact_area_top5_near_optimal_ceiling": float(np.mean([r["exact_top5_near"] for r in rows])) if count else None,
+            "verified_candidate_count_mean": float(np.mean([r["verified_count"] for r in rows])) if count else None,
+        }
+    return results
+
+
 @torch.no_grad()
 def predict(
     model: torch.nn.Module,
@@ -125,6 +189,11 @@ def main() -> None:
         default="0.0",
         help="comma-separated secondary penalties within predicted-feasible candidates",
     )
+    parser.add_argument(
+        "--candidate-pool-sizes",
+        default="",
+        help="optional comma-separated geometric verification budgets, e.g. 16,32,64,128",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -147,6 +216,15 @@ def main() -> None:
         parser.error(f"invalid feasible probability weights: {error}")
     if not probability_weights or any(value < 0 for value in probability_weights):
         parser.error("feasible probability weights must be nonnegative")
+    try:
+        pool_sizes = [
+            int(value) for value in args.candidate_pool_sizes.split(",")
+            if value.strip()
+        ]
+    except ValueError as error:
+        parser.error(f"invalid candidate pool sizes: {error}")
+    if any(size < 1 for size in pool_sizes):
+        parser.error("candidate pool sizes must be positive")
     device = torch.device(
         "cuda" if args.device == "auto" and torch.cuda.is_available()
         else "cpu" if args.device == "auto" else args.device
@@ -298,6 +376,17 @@ def main() -> None:
                         ),
                     }
                 report["ranking_sweeps"][weight_key][name][f"{threshold:.3f}"] = metrics
+                if pool_sizes:
+                    report.setdefault("candidate_pool_sweeps", {}).setdefault(
+                        weight_key, {}
+                    ).setdefault(name, {})[f"{threshold:.3f}"] = candidate_pool_metrics(
+                        parts,
+                        examples,
+                        probabilities,
+                        area_costs,
+                        threshold,
+                        pool_sizes,
+                    )
     output = (ROOT / args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -597,3 +597,42 @@ class PointDirectionInteractionScorer(nn.Module):
             violation_logits,
             query_area_scores,
         )
+
+    def forward_query_batch(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score several queries for one part while sharing point-direction encoding."""
+        if self.query_head is None:
+            raise RuntimeError("Query head was not enabled")
+        if points.shape[0] != 1 or candidate_features.shape[0] != 1:
+            raise ValueError("grouped query evaluation expects one part")
+        if query_masks.ndim == 2:
+            query_masks = query_masks[:, :, None]
+        if query_masks.ndim != 3 or query_masks.shape[1] != points.shape[1]:
+            raise ValueError("query_masks must have shape [queries, points, 1]")
+
+        directions = candidate_features[:, :, :3]
+        query_count = query_masks.shape[0]
+        representations, pooled = self._encode_directions(
+            points,
+            directions,
+            query_masks if self.query_point_pool else None,
+        )
+        query_points = points.expand(query_count, -1, -1)
+        query_directions = directions.expand(query_count, -1, -1)
+        query_features = self._query_direction_features(
+            query_points,
+            query_directions,
+            query_masks,
+        )
+        if pooled is not None:
+            query_features = torch.cat((query_features, pooled), dim=-1)
+        query_representations = representations.expand(query_count, -1, -1)
+        area_scores = self.score_head(representations).squeeze(-1)
+        violation_logits = self.query_head(
+            torch.cat((query_representations, query_features), dim=-1)
+        ).squeeze(-1)
+        return area_scores.expand(query_count, -1), violation_logits
