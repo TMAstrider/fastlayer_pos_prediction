@@ -160,3 +160,91 @@ def hard_priority_ranking(
         "ranked_indices": order.astype(np.int64),
         "selected_indices": order[:limit].astype(np.int64),
     }
+
+
+def rank_fusion_candidate_order(
+    area_costs: np.ndarray,
+    violation_probabilities: np.ndarray,
+    area_rank_weight: float = 1.5,
+) -> dict[str, Any]:
+    """Rank candidates by ensemble risk rank plus area rank.
+
+    Each probability model is converted to a within-part ordinal rank before
+    averaging, so differently calibrated probability scales do not dominate
+    the ensemble. The result is a candidate proposal order only; query
+    feasibility must be verified geometrically before accepting a candidate.
+    """
+    costs = np.asarray(area_costs, dtype=np.float64).reshape(-1)
+    probabilities = np.asarray(violation_probabilities, dtype=np.float64)
+    if probabilities.ndim == 1:
+        probabilities = probabilities[None, :]
+    if probabilities.ndim != 2 or probabilities.shape[1] != len(costs):
+        raise ValueError(
+            "violation probabilities must have shape [models, directions]"
+        )
+    if not len(costs) or not np.isfinite(costs).all() or not np.isfinite(
+        probabilities
+    ).all():
+        raise ValueError("rank fusion inputs must be nonempty and finite")
+    if area_rank_weight < 0:
+        raise ValueError("area rank weight must be nonnegative")
+
+    direction_count = len(costs)
+
+    def normalized_rank(values: np.ndarray) -> np.ndarray:
+        order = np.argsort(values, kind="stable")
+        ranks = np.empty(direction_count, dtype=np.float64)
+        ranks[order] = np.arange(direction_count, dtype=np.float64)
+        if direction_count > 1:
+            ranks /= direction_count - 1
+        return ranks
+
+    model_ranks = np.stack([
+        normalized_rank(row) for row in probabilities
+    ])
+    area_rank = normalized_rank(costs)
+    risk_rank = model_ranks.mean(axis=0)
+    combined_rank = risk_rank + float(area_rank_weight) * area_rank
+    order = np.argsort(combined_rank, kind="stable").astype(np.int64)
+    return {
+        "ranked_indices": order,
+        "risk_rank": risk_rank,
+        "area_rank": area_rank,
+        "combined_rank": combined_rank,
+    }
+
+
+def verified_candidate_ranking(
+    proposal_order: np.ndarray,
+    verified_feasible: np.ndarray,
+    actual_area_costs: np.ndarray,
+) -> dict[str, Any]:
+    """Select only geometrically verified feasible candidates, by actual area.
+
+    The input proposal order can come from a learned ranker. ``verified_feasible``
+    must come from deterministic query/support geometry; a model probability is
+    never accepted as a hard-constraint check.
+    """
+    order = np.asarray(proposal_order, dtype=np.int64).reshape(-1)
+    feasible = np.asarray(verified_feasible, dtype=bool).reshape(-1)
+    costs = np.asarray(actual_area_costs, dtype=np.float64).reshape(-1)
+    if costs.shape != feasible.shape:
+        raise ValueError("verification and area arrays must match")
+    if len(order) and (
+        int(order.min()) < 0
+        or int(order.max()) >= len(feasible)
+        or len(np.unique(order)) != len(order)
+    ):
+        raise ValueError("proposal order must contain unique valid indices")
+    if not np.isfinite(costs).all():
+        raise ValueError("actual area costs must be finite")
+
+    verified_order = order[feasible[order]]
+    ranked = verified_order[
+        np.argsort(costs[verified_order], kind="stable")
+    ]
+    return {
+        "has_verified_feasible": bool(len(ranked)),
+        "ranked_indices": ranked,
+        "unverified_or_infeasible_indices": order[~feasible[order]],
+    }

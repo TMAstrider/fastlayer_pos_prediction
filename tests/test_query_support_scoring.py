@@ -22,6 +22,8 @@ from models.query_support_scoring import (
     hard_priority_ranking,
     point_query_mask,
     query_violation_labels,
+    rank_fusion_candidate_order,
+    verified_candidate_ranking,
 )
 from tools.recognize_part_features import (
     merge_annotations,
@@ -164,6 +166,48 @@ class QuerySupportScoringTests(unittest.TestCase):
 
         self.assertEqual(ranking["ranked_indices"].tolist()[:1], [1])
         self.assertEqual(set(ranking["ranked_indices"].tolist()[1:]), {0, 2})
+
+    def test_rank_fusion_is_invariant_to_probability_scale_transforms(self) -> None:
+        costs = np.asarray([0.3, 0.0, 0.8, 0.1])
+        probabilities = np.asarray([
+            [0.1, 0.8, 0.6, 0.2],
+            [0.02, 0.95, 0.75, 0.10],
+        ])
+        scaled = probabilities * 100.0 + 7.0
+        first = rank_fusion_candidate_order(costs, probabilities, 1.5)
+        second = rank_fusion_candidate_order(costs, scaled, 1.5)
+        np.testing.assert_array_equal(
+            first["ranked_indices"], second["ranked_indices"]
+        )
+
+    def test_rank_fusion_rewards_low_risk_and_low_area_ranks(self) -> None:
+        result = rank_fusion_candidate_order(
+            area_costs=np.asarray([0.0, 1.0, 2.0]),
+            violation_probabilities=np.asarray([[0.9, 0.1, 0.2]]),
+            area_rank_weight=0.0,
+        )
+        self.assertEqual(result["ranked_indices"].tolist(), [1, 2, 0])
+
+    def test_verified_candidate_ranking_never_selects_unverified_directions(self) -> None:
+        result = verified_candidate_ranking(
+            proposal_order=np.asarray([2, 0, 3, 1]),
+            verified_feasible=np.asarray([True, False, False, True]),
+            actual_area_costs=np.asarray([4.0, 0.0, 0.0, 2.0]),
+        )
+        self.assertTrue(result["has_verified_feasible"])
+        self.assertEqual(result["ranked_indices"].tolist(), [3, 0])
+        self.assertEqual(
+            result["unverified_or_infeasible_indices"].tolist(), [2, 1]
+        )
+
+    def test_verified_candidate_ranking_reports_no_solution(self) -> None:
+        result = verified_candidate_ranking(
+            proposal_order=np.asarray([0, 1]),
+            verified_feasible=np.asarray([False, False]),
+            actual_area_costs=np.asarray([1.0, 2.0]),
+        )
+        self.assertFalse(result["has_verified_feasible"])
+        self.assertEqual(result["ranked_indices"].tolist(), [])
 
     def test_point_query_mask_keeps_selection_attached_to_faces(self) -> None:
         mask = point_query_mask(

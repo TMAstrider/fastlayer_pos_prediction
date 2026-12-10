@@ -15,7 +15,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from models.runtime import load_query_model
-from models.query_support_scoring import hard_priority_ranking
+from models.query_support_scoring import (
+    hard_priority_ranking,
+    rank_fusion_candidate_order,
+)
 from scripts.train_query_conditioned import (
     discover_label_paths,
     load_dataset,
@@ -81,12 +84,25 @@ def candidate_pool_metrics(
     area_costs: list[np.ndarray] | np.ndarray,
     threshold: float,
     pool_sizes: list[int],
+    ranking_mode: str = "hard_threshold",
+    area_rank_weight: float = 1.5,
 ) -> dict[str, dict[str, float | int | None]]:
     """Evaluate exact query filtering and area re-ranking within candidate pools."""
     if not pool_sizes or any(size < 1 for size in pool_sizes):
         raise ValueError("candidate pool sizes must be positive")
-    if not (len(probabilities) == len(area_costs) == len(examples)):
-        raise ValueError("candidate-pool inputs must match the example count")
+    probability_values = np.asarray(probabilities, dtype=np.float64)
+    if probability_values.ndim == 2:
+        if len(probability_values) != len(examples):
+            raise ValueError("candidate-pool inputs must match the example count")
+        model_probability_values = None
+    elif probability_values.ndim == 3:
+        if probability_values.shape[1] != len(examples):
+            raise ValueError("candidate-pool inputs must match the example count")
+        model_probability_values = probability_values
+    else:
+        raise ValueError("probabilities must have shape [examples, directions] or [models, examples, directions]")
+    if len(area_costs) != len(examples):
+        raise ValueError("candidate-pool area costs must match the example count")
     results = {}
     for pool_size in sorted(set(pool_sizes)):
         rows = []
@@ -97,9 +113,28 @@ def candidate_pool_metrics(
                 continue
             geometry_area = np.asarray(part["areas"], dtype=np.float64)
             costs = np.asarray(area_costs[row_index], dtype=np.float64)
-            probability = np.asarray(probabilities[row_index], dtype=np.float64)
-            ranking = hard_priority_ranking(costs, probability, threshold)
-            pool = ranking["ranked_indices"][:pool_size]
+            probability = (
+                model_probability_values[:, row_index, :]
+                if model_probability_values is not None
+                else probability_values[row_index]
+            )
+            if ranking_mode == "rank_fusion":
+                ranking_indices = rank_fusion_candidate_order(
+                    costs,
+                    probability,
+                    area_rank_weight=area_rank_weight,
+                )["ranked_indices"]
+            elif ranking_mode == "hard_threshold":
+                if model_probability_values is not None:
+                    probability = probability.mean(axis=0)
+                ranking_indices = hard_priority_ranking(
+                    costs,
+                    probability,
+                    threshold,
+                )["ranked_indices"]
+            else:
+                raise ValueError(f"unknown candidate ranking mode: {ranking_mode}")
+            pool = ranking_indices[:pool_size]
             oracle_area = float(geometry_area[feasible].min())
             near_optimal = feasible & (
                 geometry_area <= 1.10 * oracle_area + 1e-9
@@ -194,6 +229,12 @@ def main() -> None:
         default="",
         help="optional comma-separated geometric verification budgets, e.g. 16,32,64,128",
     )
+    parser.add_argument(
+        "--candidate-ranking-mode",
+        choices=["hard_threshold", "rank_fusion"],
+        default="hard_threshold",
+    )
+    parser.add_argument("--area-rank-weight", type=float, default=1.5)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -225,6 +266,8 @@ def main() -> None:
         parser.error(f"invalid candidate pool sizes: {error}")
     if any(size < 1 for size in pool_sizes):
         parser.error("candidate pool sizes must be positive")
+    if args.area_rank_weight < 0:
+        parser.error("area rank weight must be nonnegative")
     device = torch.device(
         "cuda" if args.device == "auto" and torch.cuda.is_available()
         else "cpu" if args.device == "auto" else args.device
@@ -263,6 +306,10 @@ def main() -> None:
     probability_sets = {
         name: predictions[name]["probabilities"] for name in probability_names
     }
+    raw_probability_stack = np.stack(
+        [probability_sets[name] for name in probability_names],
+        axis=0,
+    )
     probability_sets = probability_aggregates(probability_sets)
     report = {
         "label_dir": str(label_dir),
@@ -274,6 +321,8 @@ def main() -> None:
         "query_count": len(examples),
         "checkpoints": {name: str((ROOT / path).resolve()) for name, path in args.checkpoint},
         "thresholds": thresholds,
+        "candidate_ranking_mode": args.candidate_ranking_mode,
+        "area_rank_weight": args.area_rank_weight,
         "ranking_sweeps": {},
     }
     area_costs = [-row for row in selected_scores]
@@ -376,16 +425,26 @@ def main() -> None:
                         ),
                     }
                 report["ranking_sweeps"][weight_key][name][f"{threshold:.3f}"] = metrics
-                if pool_sizes:
+                if pool_sizes and (
+                    args.candidate_ranking_mode != "rank_fusion"
+                    or name == "mean"
+                ):
+                    pool_probabilities = (
+                        raw_probability_stack
+                        if args.candidate_ranking_mode == "rank_fusion"
+                        else probabilities
+                    )
                     report.setdefault("candidate_pool_sweeps", {}).setdefault(
                         weight_key, {}
                     ).setdefault(name, {})[f"{threshold:.3f}"] = candidate_pool_metrics(
                         parts,
                         examples,
-                        probabilities,
+                        pool_probabilities,
                         area_costs,
                         threshold,
                         pool_sizes,
+                        ranking_mode=args.candidate_ranking_mode,
+                        area_rank_weight=args.area_rank_weight,
                     )
     output = (ROOT / args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)

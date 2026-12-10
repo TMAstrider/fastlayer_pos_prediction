@@ -70,6 +70,28 @@ class QueryEnsembleEvaluationTests(unittest.TestCase):
         self.assertEqual(result["1"]["predicted_area_top1_near_optimal_rate"], 1.0)
         self.assertEqual(result["1"]["exact_area_top1_near_optimal_ceiling"], 1.0)
 
+    def test_candidate_pool_rank_fusion_uses_each_model_probability_rank(self):
+        parts = [{
+            "feasible": np.asarray([[True, True, False]]),
+            "areas": np.asarray([1.0, 1.05, 3.0]),
+        }]
+        probabilities = np.asarray([
+            [[0.01, 0.9, 0.8]],
+            [[0.02, 90.0, 80.0]],
+        ])
+        result = candidate_pool_metrics(
+            parts,
+            [(0, 0)],
+            probabilities,
+            [np.asarray([0.0, 1.0, 2.0])],
+            threshold=0.5,
+            pool_sizes=[2],
+            ranking_mode="rank_fusion",
+            area_rank_weight=0.0,
+        )
+        self.assertEqual(result["2"]["pool_feasible_found_rate"], 1.0)
+        self.assertEqual(result["2"]["pool_near_optimal_found_rate"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
