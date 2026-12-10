@@ -201,6 +201,29 @@ class QueryConditionedTrainingTests(unittest.TestCase):
         self.assertEqual(tuple(areas.shape), (1, 2))
         self.assertEqual(tuple(logits.shape), (1, 2))
 
+    def test_multiple_conditioning_stages_keep_query_interface(self) -> None:
+        torch.manual_seed(23)
+        model = PointDirectionInteractionScorer(
+            point_channels=6,
+            point_embedding_dim=8,
+            interaction_hidden_dim=4,
+            direction_hidden_dim=4,
+            candidate_chunk_size=2,
+            dropout=0.0,
+            enable_query_head=True,
+            query_hidden_dim=4,
+            conditioning_stages=2,
+        ).eval()
+        self.assertEqual(model.conditioning_stages, 2)
+        self.assertEqual(len(model.extra_direction_conditions), 1)
+        points = torch.randn(1, 5, 6)
+        directions = torch.randn(1, 3, 3)
+        masks = torch.zeros(1, 5, 1)
+        masks[:, :2] = 1.0
+        areas, logits = model.forward_conditioned(points, directions, masks)
+        self.assertEqual(tuple(areas.shape), (1, 3))
+        self.assertEqual(tuple(logits.shape), (1, 3))
+
     def test_query_metrics_verify_feasibility_before_area(self) -> None:
         parts = [conditional_part()]
         examples = [(0, 0), (0, 1)]

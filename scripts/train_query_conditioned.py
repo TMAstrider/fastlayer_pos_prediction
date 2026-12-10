@@ -599,6 +599,12 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--query-hidden-dim", type=int, default=64)
+    parser.add_argument(
+        "--conditioning-stages",
+        type=int,
+        default=1,
+        help="number of direction-conditioned refinement stages (1 preserves the old model)",
+    )
     parser.add_argument("--query-point-pool", action="store_true")
     parser.add_argument("--query-support-angle-deg", type=float, default=45.0)
     parser.add_argument("--query-support-angle-feature", action="store_true")
@@ -637,6 +643,7 @@ def main() -> None:
         or args.epochs < 1
         or args.patience < 1
         or args.query_hidden_dim < 1
+        or args.conditioning_stages < 1
         or args.pairwise_weight < 0
         or args.pairwise_margin < 0
         or not 0.0 < args.query_support_angle_deg < 90.0
@@ -749,6 +756,7 @@ def main() -> None:
             dropout=float(config["dropout"]),
             enable_query_head=True,
             query_hidden_dim=args.query_hidden_dim,
+            conditioning_stages=args.conditioning_stages,
             query_point_pool=args.query_point_pool,
             query_support_angle_deg=args.query_support_angle_deg,
             query_support_angle_feature=args.query_support_angle_feature,
@@ -761,9 +769,15 @@ def main() -> None:
             strict=False,
         )
         unexpected = list(incompatible.unexpected_keys)
+        allowed_missing_prefixes = ("query_head.", "query_readout.")
+        if architecture == "point_direction" and args.conditioning_stages > 1:
+            allowed_missing_prefixes += (
+                "extra_direction_conditions.",
+                "extra_condition_refines.",
+            )
         missing = [
             key for key in incompatible.missing_keys
-            if not key.startswith(("query_head.", "query_readout."))
+            if not key.startswith(allowed_missing_prefixes)
         ]
         if unexpected or missing:
             raise RuntimeError(
@@ -781,6 +795,11 @@ def main() -> None:
         trainable_prefixes = ("query_head.", "query_readout.")
     else:
         trainable_prefixes = ("query_head.",)
+        if args.conditioning_stages > 1:
+            trainable_prefixes += (
+                "extra_direction_conditions.",
+                "extra_condition_refines.",
+            )
     trainable_parameters = []
     for name, parameter in model.named_parameters():
         parameter.requires_grad = name.startswith(trainable_prefixes)
@@ -1040,6 +1059,7 @@ def main() -> None:
         "point_count": args.point_count,
         "direction_count": len(train_parts[0]["directions"]),
         "query_hidden_dim": args.query_hidden_dim,
+        "conditioning_stages": args.conditioning_stages,
         "query_point_pool": args.query_point_pool,
         "query_support_angle_deg": args.query_support_angle_deg,
         "query_support_angle_feature": args.query_support_angle_feature,
@@ -1083,6 +1103,7 @@ def main() -> None:
                 "query_point_pool": args.query_point_pool,
                 "query_support_angle_deg": args.query_support_angle_deg,
                 "query_support_angle_feature": args.query_support_angle_feature,
+                "conditioning_stages": args.conditioning_stages,
             }
         ),
     }
