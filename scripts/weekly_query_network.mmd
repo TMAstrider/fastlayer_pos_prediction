@@ -1,0 +1,59 @@
+%%{init: {
+  "theme": "base",
+  "themeVariables": {
+    "fontFamily": "Noto Sans CJK SC, Microsoft YaHei, sans-serif",
+    "fontSize": "20px",
+    "primaryColor": "#ffffff",
+    "primaryTextColor": "#17202a",
+    "primaryBorderColor": "#c9d2da",
+    "lineColor": "#7f8c99",
+    "secondaryColor": "#eaf0fc",
+    "tertiaryColor": "#e8f6f0"
+  }
+}}%%
+block-beta
+columns 6
+  MESH["零件 Mesh"]
+  POINTS["4096 点<br/>XYZ + 法向"]
+  ENCODER["Point Encoder"]
+  DIRECTION["FiLM<br/>方向交互"]
+  POOL["Global Max Pool"]
+  AREA["面积评分 Head"]
+  QUERY["Query 面"]
+  MASK["点级 Mask"]
+  space
+  space
+  space
+  VIOLATION["违规评分 Head"]
+  DIRS["256 方向"]
+  space
+  space
+  space
+  RANK["Query 优先排序"]
+  space
+  space
+  space
+  space
+  VERIFY["几何复核"]
+  TOPK["Top-K 位姿"]
+
+  MESH --> POINTS
+  POINTS --> ENCODER
+  QUERY --> MASK
+  MASK --> ENCODER
+  DIRS --> DIRECTION
+  ENCODER --> DIRECTION
+  DIRECTION --> POOL
+  POOL --> AREA
+  POOL --> VIOLATION
+  AREA --> RANK
+  VIOLATION --> RANK
+  RANK --> VERIFY
+  VERIFY --> TOPK
+
+  classDef input fill:#ffffff,stroke:#9aa7b4,stroke-width:1.5px,color:#17202a;
+  classDef network fill:#eaf0fc,stroke:#7fa1e4,stroke-width:1.5px,color:#17202a;
+  classDef output fill:#e8f6f0,stroke:#73bfa1,stroke-width:1.5px,color:#17202a;
+  class MESH,POINTS,QUERY,MASK,DIRS input;
+  class ENCODER,DIRECTION,POOL,AREA,VIOLATION network;
+  class RANK,VERIFY,TOPK output;
