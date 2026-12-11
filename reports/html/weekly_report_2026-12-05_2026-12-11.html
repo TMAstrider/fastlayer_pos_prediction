@@ -174,6 +174,24 @@ h2{font-size:23px;letter-spacing:-.025em;line-height:1.25;margin:5px 0 0}
 .summary.plan h3::before{background:var(--green)}
 .summary ul{margin:0;padding-left:18px;color:#40505e;font-size:12px}
 .summary li{margin:6px 0}
+.table-wrap{width:100%;overflow-x:auto;margin-top:14px;border:1px solid var(--line);border-radius:12px}
+.data-table{width:100%;border-collapse:collapse;font-size:11.5px;background:#fff}
+.data-table th,.data-table td{padding:9px 11px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+.data-table th:first-child,.data-table td:first-child{text-align:left}
+.data-table thead th{background:var(--surface-soft);color:var(--muted);font-size:10.5px;font-weight:750}
+.data-table tbody tr:last-child td{border-bottom:0}
+.data-table .em{color:var(--green);font-weight:800}
+.details-card{margin-top:14px;border:1px solid var(--line);border-radius:12px;background:var(--surface-soft)}
+.details-card summary{padding:11px 14px;cursor:pointer;font-size:12px;font-weight:700;color:#40505e}
+.details-card[open] summary{border-bottom:1px solid var(--line)}
+.details-body{padding:0 12px 8px}
+.check-list{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}
+.check-item{display:flex;gap:9px;align-items:flex-start;padding:11px 12px;border:1px solid #d8ebe3;border-radius:10px;background:#f5fbf8;font-size:11.5px}
+.check-mark{display:grid;place-items:center;flex:0 0 18px;width:18px;height:18px;border-radius:50%;background:var(--green);color:#fff;font-size:11px;font-weight:800}
+.perf-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
+.perf-kpi{padding:14px;border-radius:12px;border:1px solid var(--line);background:var(--surface-soft)}
+.perf-kpi b{display:block;font-size:20px;letter-spacing:-.025em}
+.perf-kpi span{display:block;color:var(--muted);font-size:10.8px;margin-top:3px}
 .footer{margin-top:34px;padding-top:18px;border-top:1px solid var(--line);color:#84919c;font-size:10.5px}
 code{font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;background:#eef2f5;padding:1px 5px;border-radius:4px}
 @media (max-width:960px){
@@ -181,11 +199,12 @@ code{font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;background:#e
   .two-col,.chart-grid,.visual-grid{grid-template-columns:1fr}
   .timeline{grid-template-columns:repeat(3,1fr)}
   .delivery-grid{grid-template-columns:repeat(2,1fr)}
+  .perf-kpis{grid-template-columns:repeat(2,1fr)}
 }
 @media (max-width:650px){
   .page{width:min(100% - 24px,1180px);padding-top:24px}
   .hero{padding:28px 22px}
-  .kpis,.summary-grid,.branch-grid,.delivery-grid{grid-template-columns:1fr}
+  .kpis,.summary-grid,.branch-grid,.delivery-grid,.perf-kpis,.check-list{grid-template-columns:1fr}
   .timeline{grid-template-columns:1fr 1fr}
   .flow{grid-template-columns:1fr}
   .flow-step::after{display:none}
@@ -333,6 +352,102 @@ code{font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;background:#e
 
 <section class="section">
   <div class="section-head">
+    <div><div class="section-kicker">PERFORMANCE</div><h2>端到端性能：15.3 s → 4.1 s</h2></div>
+    <div class="section-copy">同一台 i5-12400F / 16 GB、同一 ONNX、同一 config 和命令，只更换输入网格。</div>
+  </div>
+  <div class="card">
+    <div class="perf-kpis">
+      <div class="perf-kpi"><b>3.7×</b><span>turbine EXE 端到端提速</span></div>
+      <div class="perf-kpi"><b>5.3×</b><span>turbine Python 端到端提速</span></div>
+      <div class="perf-kpi"><b>50×</b><span>单方向投影栅格化</span></div>
+      <div class="perf-kpi"><b>5–6 µs/面</b><span>几何部分近似线性伸缩</span></div>
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>输入</th><th>面数</th><th>优化前</th><th>优化后</th><th>提速</th></tr></thead>
+        <tbody>
+          <tr><td><code>turbine.stl</code></td><td>316,516</td><td>15.3 s（EXE）</td><td>4.1 s（EXE）/ 2.9 s（Python）</td><td class="em">3.7× / 5.3×</td></tr>
+          <tr><td><code>sample.stl</code></td><td>19,218</td><td>未测</td><td>2.9 s（EXE）/ 1.3 s（Python）</td><td>—</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="caption">EXE 时间包含 PyInstaller 启动和解包；Python 时间用于排除固定打包开销。表内两次 turbine 优化前实测分别为 15.28 s、14.46 s。</div>
+  </div>
+
+  <div class="chart-grid" style="margin-top:16px">
+    <div class="card chart-card">
+      <h3 class="chart-title">端到端对比</h3>
+      <p class="chart-sub">turbine 与自带小样例的优化前后耗时。</p>
+      <div id="chart-end-to-end" class="chart" aria-label="端到端性能对比柱状图"></div>
+      <div class="caption">固定模型只使用 4096 点，因此面数增加主要影响网格读取、特征识别、方向复核和投影。</div>
+    </div>
+    <div class="card chart-card">
+      <h3 class="chart-title">主要瓶颈拆解</h3>
+      <p class="chart-sub">turbine 各阶段耗时，单位 s。最短的投影优化贡献最大。</p>
+      <div id="chart-stage" class="chart" aria-label="分阶段性能瓶颈对比"></div>
+      <div class="caption">逐三角形 Python 循环改为全量向量化后，单个支撑方向的投影从 1.97 s 降到 0.04 s。</div>
+    </div>
+  </div>
+
+  <div class="chart-grid" style="margin-top:16px">
+    <div class="card chart-card">
+      <h3 class="chart-title">规模伸缩</h3>
+      <p class="chart-sub">几何部分耗时（识别 + 256 方向 + 投影），不含 ONNX Runtime。</p>
+      <div id="chart-scaling" class="chart" aria-label="几何耗时随面数变化曲线"></div>
+      <div class="caption">面数从 19k 增至 307k，几何部分从 0.141 s 增至 1.799 s，实测接近线性。</div>
+    </div>
+    <div class="card chart-card">
+      <h3 class="chart-title">回归与等价性</h3>
+      <p class="chart-sub">性能改动没有改变候选方向、支撑面积或几何标签。</p>
+      <div class="check-list">
+        <div class="check-item"><span class="check-mark">✓</span><span><b>turbine 输出</b><br>Top-1 224，面积 11988 mm²</span></div>
+        <div class="check-item"><span class="check-mark">✓</span><span><b>空 Query</b><br>方向 246，返回 256 个候选</span></div>
+        <div class="check-item"><span class="check-mark">✓</span><span><b>标记 Query</b><br>178 淘汰 → 107，违规 0</span></div>
+        <div class="check-item"><span class="check-mark">✓</span><span><b>栅格化等价</b><br>300 组随机网格 bit-exact</span></div>
+        <div class="check-item"><span class="check-mark">✓</span><span><b>256 方向复核</b><br>与旧实现逐元素一致</span></div>
+        <div class="check-item"><span class="check-mark">✓</span><span><b>顶点分组标签</b><br>与 <code>np.unique</code> 全等</span></div>
+      </div>
+    </div>
+  </div>
+
+  <details class="details-card">
+    <summary>展开：分阶段耗时与规模伸缩原始表</summary>
+    <div class="details-body">
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>阶段（turbine，s）</th><th>优化前</th><th>优化后</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>EXE 启动/解包</td><td>1.7</td><td>1.7</td><td>PyInstaller 单文件固定开销</td></tr>
+            <tr><td>ORT 初始化 + 推理</td><td>0.9</td><td>0.8</td><td>固定 4096 点，与面数弱相关</td></tr>
+            <tr><td>特征识别</td><td>1.2</td><td>0.75</td><td><code>lexsort</code> 分组，去掉重复稀疏矩阵</td></tr>
+            <tr><td>256 方向复核</td><td>1.0</td><td>0.29</td><td>余弦阈值 + 边界带精确复核</td></tr>
+            <tr><td>投影栅格化 ×5</td><td>9.9</td><td>0.20</td><td>全量向量化，单方向 1.97 s → 0.04 s</td></tr>
+            <tr><td>投影其余部分 ×5</td><td>0.5</td><td>0.28</td><td>旋转、三角形几何、悬角分类</td></tr>
+            <tr><td>其余流程</td><td>0.4</td><td>0.35</td><td>读网格、采样、写 JSON</td></tr>
+            <tr><td><b>合计</b></td><td><b>≈15.6</b></td><td><b>≈4.1</b></td><td>与 15.3 s / 4.1 s 实测一致</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="caption">优化前阶段值由 cProfile 与总时长反推校正；cProfile 自身开销约 +4 s。</div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>面数</th><th>识别（ms）</th><th>256 方向（ms）</th><th>投影 ×5（ms）</th><th>合计（ms）</th><th>µs/面</th></tr></thead>
+          <tbody>
+            <tr><td>19 k</td><td>53</td><td>64</td><td>25</td><td>141</td><td>7.4</td></tr>
+            <tr><td>77 k</td><td>205</td><td>76</td><td>85</td><td>366</td><td>4.8</td></tr>
+            <tr><td>173 k</td><td>557</td><td>186</td><td>196</td><td>939</td><td>5.4</td></tr>
+            <tr><td>307 k</td><td>1071</td><td>318</td><td>409</td><td>1799</td><td>5.9</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="caption">识别为 <code>O(n log n)</code>，方向扫描为 <code>O(256n)</code>，投影为 <code>O(n + r log r + W·H)</code>。</div>
+    </div>
+  </details>
+</section>
+
+<section class="section">
+  <div class="section-head">
     <div><div class="section-kicker">QUERY EVIDENCE</div><h2>Query 是否真的改变了推荐</h2></div>
     <div class="section-copy">同一模型、同一面积主干，只切换 Query mask。Query 推荐的 Top-1 通过保护面复核，无 Query 的 Top-1 触碰到保护面。</div>
   </div>
@@ -400,7 +515,7 @@ code{font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;background:#e
       <ul>
         <li>建立 Query 条件推荐训练、评估、可视化和候选复核链路。</li>
         <li>4 模型集成把 Top-1/Top-5 可行率提高到 92.7%/98.2%。</li>
-        <li>完成 ONNX 导出、CLI 包装、结果协议和冒烟验证。</li>
+        <li>端到端提速 3.7×/5.3×，并完成 ONNX、CLI 和冒烟验证。</li>
       </ul>
     </article>
     <article class="summary problem">
@@ -424,7 +539,7 @@ code{font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;background:#e
 
 <footer class="footer">
   数据来源：<code>reports/query_*_2026-12-10</code>、<code>reports/pointnet_multistage_query_2026-12-10.md</code>、<code>reports/query_v2_selected_blender_2026-12-06</code>、<code>artifacts/shape0223_weekly_rerender</code>。<br>
-  本文件为离线单文件报告；图片已内嵌，图表由本地脚本绘制。
+  性能数据来自用户记录的 i5-12400F / 16 GB 同机对比。本文件为离线单文件报告；图片已内嵌，图表由本地脚本绘制。
 </footer>
 </main>
 
@@ -554,11 +669,100 @@ code{font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;background:#e
     });
   }
 
+  function groupedEndToEndChart(id) {
+    const box = document.getElementById(id);
+    const {svg,plot} = frame(box,300,{left:52,right:18,top:35,bottom:48});
+    const labels=["turbine.stl","sample.stl"];
+    const series=[
+      {name:"优化前 EXE",color:C.gray,values:[15.3,null]},
+      {name:"优化后 EXE",color:C.blue,values:[4.1,2.9]},
+      {name:"优化后 Python",color:C.green,values:[2.9,1.3]}
+    ];
+    const yMax=16;
+    axes(svg,plot,{xMin:0,xMax:1,yMin:0,yMax,yTicks:8,yLabel:"端到端耗时（s）"});
+    const slot=(plot.x1-plot.x0)/labels.length;
+    labels.forEach((label,i) => {
+      const groupW=series.length*28+8;
+      const start=plot.x0+slot*i+(slot-groupW)/2;
+      series.forEach((s,j) => {
+        const value=s.values[i];
+        if (value === null) return;
+        const h=(plot.y1-plot.y0)*value/yMax;
+        const x=start+j*28;
+        const rect=el("rect",{x,y:plot.y1-h,width:22,height:h,rx:5,fill:s.color,opacity:.92},svg);
+        const title=el("title",{},rect);
+        title.textContent=`${label} ${s.name}: ${value} s`;
+        const text=el("text",{x:x+11,y:plot.y1-h-7,"text-anchor":"middle",fill:C.text,"font-size":9.5,"font-weight":700},svg);
+        text.textContent=value;
+      });
+      const t=el("text",{x:plot.x0+slot*i+slot/2,y:plot.y1+22,"text-anchor":"middle",fill:C.muted,"font-size":11},svg);
+      t.textContent=label;
+    });
+    const legend=el("g",{},svg);
+    series.forEach((s,i) => {
+      const x=plot.x0+i*112,y=16;
+      el("rect",{x,y:y-7,width:12,height:7,rx:2,fill:s.color},legend);
+      const text=el("text",{x:x+17,y,fill:C.muted,"font-size":9.5},legend);
+      text.textContent=s.name;
+    });
+  }
+
+  function horizontalStageChart(id) {
+    const box=document.getElementById(id);
+    const {svg,plot}=frame(box,312,{left:130,right:28,top:28,bottom:32});
+    const stages=[
+      {name:"投影栅格 ×5",before:9.9,after:.20},
+      {name:"特征识别",before:1.2,after:.75},
+      {name:"256 方向复核",before:1.0,after:.29},
+      {name:"投影其余 ×5",before:.5,after:.28},
+      {name:"ORT + 推理",before:.9,after:.8},
+      {name:"EXE 启动",before:1.7,after:1.7}
+    ];
+    const xMax=10.5;
+    for(let i=0;i<=5;i++){
+      const value=xMax*i/5;
+      const x=plot.x0+(plot.x1-plot.x0)*i/5;
+      el("line",{x1:x,y1:plot.y0,x2:x,y2:plot.y1,stroke:C.grid},svg);
+      const t=el("text",{x,y:plot.y1+19,"text-anchor":"middle",fill:C.muted,"font-size":9.5},svg);
+      t.textContent=value.toFixed(1);
+    }
+    const rowH=(plot.y1-plot.y0)/stages.length;
+    stages.forEach((stage,i)=>{
+      const y=plot.y0+rowH*i+rowH/2;
+      const label=el("text",{x:plot.x0-9,y:y+3,"text-anchor":"end",fill:C.text,"font-size":10},svg);
+      label.textContent=stage.name;
+      [[stage.before,C.gray,-4],[stage.after,C.blue,5]].forEach(([value,color,dy])=>{
+        const width=(plot.x1-plot.x0)*value/xMax;
+        const rect=el("rect",{x:plot.x0,y:y+dy,width,height:7,rx:3,fill:color},svg);
+        const title=el("title",{},rect);
+        title.textContent=`${stage.name}: ${value.toFixed(2)} s`;
+        const text=el("text",{x:plot.x0+width+5,y:y+dy+7,fill:C.muted,"font-size":8.5},svg);
+        text.textContent=value.toFixed(value<1?2:1);
+      });
+    });
+    const legend=el("g",{},svg);
+    [{name:"优化前",color:C.gray,x:plot.x0},{name:"优化后",color:C.blue,x:plot.x0+82}].forEach(item=>{
+      el("rect",{x:item.x,y:10,width:12,height:7,rx:2,fill:item.color},legend);
+      const t=el("text",{x:item.x+17,y:17,fill:C.muted,"font-size":9.5},legend);
+      t.textContent=item.name;
+    });
+  }
+
   lineChart("chart-area-quality",{
     labels:["Top-1","Top-5","Top-10"], yMin:0,yMax:100,yTicks:5,yLabel:"面积误差 ≤10% 命中（%）",
     series:[
       {name:"全局池化",color:C.gray,values:[2,5,15]},
       {name:"逐点方向交互",color:C.blue,values:[42,88,98],fill:true}
+    ]
+  });
+
+  groupedEndToEndChart("chart-end-to-end");
+  horizontalStageChart("chart-stage");
+
+  lineChart("chart-scaling",{
+    labels:["19 k","77 k","173 k","307 k"], yMin:0,yMax:2,yTicks:4,yLabel:"几何部分耗时（s）",digits:3,
+    series:[
+      {name:"识别 + 256 方向 + 投影",color:C.blue,values:[0.141,0.366,0.939,1.799],fill:true}
     ]
   });
 
