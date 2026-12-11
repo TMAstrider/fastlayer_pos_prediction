@@ -27,6 +27,10 @@
 !/packaging/**
 !/examples/
 !/examples/**
+!/reports/
+!/reports/html/
+/reports/html/*
+!/reports/html/*.html
 !/README.md
 !/requirements.txt
 !/requirements-windows-runtime.txt
