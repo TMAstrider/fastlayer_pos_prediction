@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -295,22 +296,35 @@ def source_only_source_faces_by_direction(
     source_parts: list[np.ndarray] = []
     threshold_deg = float(limits["self_support_angle_threshold_deg"])
     horizontal_sine = np.sin(np.deg2rad(float(horizontal_tolerance_deg)))
+    # Comparing the cosine avoids an arccos over every downward face. Faces
+    # whose cosine is within a small band of the threshold are re-evaluated
+    # with the exact angle formula so the classification is unchanged.
+    cosine_limit = math.cos(math.radians(threshold_deg + 1e-10))
+    cosine_band = 1e-9
+    acceptance_limit = max(cosine_limit - cosine_band, 1e-9)
+    rejection_limit = max(cosine_limit + cosine_band, acceptance_limit)
+    downward = areas > 1e-12
+    all_faces_have_area = bool(downward.all())
     for raw_direction in direction_values:
         direction = raw_direction / np.linalg.norm(raw_direction)
         upward_normal = normals @ direction
-        candidate = (
-            (upward_normal < -1e-9)
-            & (areas > 1e-12)
+        candidate = upward_normal <= -rejection_limit
+        if not all_faces_have_area:
+            candidate &= downward
+        boundary_mask = (
+            (upward_normal > -rejection_limit)
+            & (upward_normal <= -acceptance_limit)
         )
-        candidate_indices = np.flatnonzero(candidate)
-        if len(candidate_indices):
+        if not all_faces_have_area:
+            boundary_mask &= downward
+        boundary = np.flatnonzero(boundary_mask)
+        if len(boundary):
             angles = np.degrees(np.arccos(np.clip(
-                -upward_normal[candidate_indices],
+                -upward_normal[boundary],
                 0.0,
                 1.0,
             )))
-            keep = angles <= threshold_deg + 1e-10
-            candidate[candidate_indices[~keep]] = False
+            candidate[boundary[angles <= threshold_deg + 1e-10]] = True
         for face_ids, axis in zip(feature_face_parts, feature_axes):
             if abs(float(axis @ direction)) <= horizontal_sine + 1e-12:
                 candidate[face_ids] = False

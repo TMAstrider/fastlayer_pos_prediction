@@ -173,7 +173,7 @@ def triangle_geometry(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarr
     double_area = np.linalg.norm(cross, axis=1)
     normals = np.zeros_like(cross)
     good = double_area > 1e-12
-    normals[good] = cross[good] / double_area[good, None]
+    np.divide(cross, double_area[:, None], out=normals, where=good[:, None])
     return triangles, normals, double_area * 0.5
 
 

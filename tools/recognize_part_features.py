@@ -36,14 +36,33 @@ def triangle_geometry(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarr
     return triangles, normals, double_area * 0.5
 
 
-def face_adjacency(vertices: np.ndarray, faces: np.ndarray) -> sparse.csr_matrix:
-    """Build undirected face adjacency while merging duplicated STL vertices."""
+def face_adjacency_pairs(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return face pairs that share an edge after merging duplicate vertices."""
     vertices = np.asarray(vertices, dtype=np.float64)
     faces = np.asarray(faces, dtype=np.int64)
     scale = max(float(np.ptp(vertices, axis=0).max()), 1.0)
     quantum = scale * 1e-7
     packed = np.rint(vertices / quantum).astype(np.int64)
-    _, vertex_ids = np.unique(packed, axis=0, return_inverse=True)
+    if not len(packed):
+        vertex_ids = np.zeros(0, dtype=np.int64)
+    else:
+        # np.unique(axis=0) spends a lot of time in argsort bookkeeping. The
+        # same lexicographic grouping via lexsort plus a first-of-group mask is
+        # materially faster on million-vertex STL meshes.
+        order = np.lexsort((packed[:, 2], packed[:, 1], packed[:, 0]))
+        sorted_packed = packed[order]
+        group_start = np.empty(len(sorted_packed), dtype=bool)
+        group_start[0] = True
+        np.any(
+            sorted_packed[1:] != sorted_packed[:-1],
+            axis=1,
+            out=group_start[1:],
+        )
+        vertex_ids = np.empty(len(packed), dtype=np.int64)
+        vertex_ids[order] = np.cumsum(group_start) - 1
     indexed_faces = vertex_ids[faces]
 
     edge_faces = np.concatenate([np.arange(len(faces), dtype=np.int64)] * 3)
@@ -62,6 +81,12 @@ def face_adjacency(vertices: np.ndarray, faces: np.ndarray) -> sparse.csr_matrix
     different_faces = first_faces != second_faces
     rows = first_faces[different_faces]
     columns = second_faces[different_faces]
+    return rows, columns
+
+
+def face_adjacency(vertices: np.ndarray, faces: np.ndarray) -> sparse.csr_matrix:
+    """Build undirected face adjacency while merging duplicated STL vertices."""
+    rows, columns = face_adjacency_pairs(vertices, faces)
     data = np.ones(len(rows), dtype=np.uint8)
     adjacency = sparse.coo_matrix((data, (rows, columns)), shape=(len(faces), len(faces))).tocsr()
     return adjacency.maximum(adjacency.T).astype(bool).tocsr()
@@ -74,12 +99,11 @@ def smooth_face_regions(
     normal_tolerance_deg: float,
 ) -> np.ndarray:
     """Assign faces to edge-connected regions with bounded normal change."""
-    adjacency = face_adjacency(vertices, faces)
-    upper = sparse.triu(adjacency, k=1).tocoo()
-    dots = np.einsum("ij,ij->i", normals[upper.row], normals[upper.col])
+    rows, columns = face_adjacency_pairs(vertices, faces)
+    dots = np.einsum("ij,ij->i", normals[rows], normals[columns])
     compatible = dots >= math.cos(math.radians(normal_tolerance_deg)) - 1e-10
-    rows = upper.row[compatible]
-    columns = upper.col[compatible]
+    rows = rows[compatible]
+    columns = columns[compatible]
     graph = sparse.coo_matrix(
         (np.ones(len(rows), dtype=np.uint8), (rows, columns)),
         shape=(len(faces), len(faces)),
@@ -255,11 +279,12 @@ def recognize_features(
 
     features: list[dict[str, Any]] = []
     rejections: Counter[str] = Counter()
-    for label in np.unique(labels):
-        face_ids = np.flatnonzero(labels == label)
+    label_values, label_counts = np.unique(labels, return_counts=True)
+    for label, label_size in zip(label_values, label_counts):
         # Internal full cylinders generally need at least a handful of faces.
-        if len(face_ids) < 4:
+        if label_size < 4:
             continue
+        face_ids = np.flatnonzero(labels == label)
         fit = fit_cylinder(centroids[face_ids], normals[face_ids], areas[face_ids])
         if fit is None:
             rejections["not_a_stable_cylinder"] += 1

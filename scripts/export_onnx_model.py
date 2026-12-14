@@ -81,6 +81,8 @@ def export_onnx(
     output: Path,
     opset: int = 17,
     force: bool = False,
+    model_version: str = "weights-v1",
+    direction_set_version: str = "directions-v1",
 ) -> Path:
     bundle_dir = bundle_dir.resolve()
     output = output.resolve()
@@ -136,11 +138,14 @@ def export_onnx(
         "schema_version": "1",
         "bundle_type": "fastlayer_query_conditioned_pose_scorer",
         "model_name": "FastPose_Type1",
+        "model_version": model_version,
         "checkpoint_config_name": str(
             config.get("name", "")
         ),
         "checkpoint_sha256": sha256(checkpoint_path),
         "export_payload_sha256": sha256(output),
+        "direction_set_version": direction_set_version,
+        "direction_set_sha256": sha256(directions_path),
         "point_count": str(point_count),
         "point_channels": "6",
         "direction_count": str(direction_count),
@@ -182,6 +187,14 @@ def main() -> None:
     )
     parser.add_argument("--opset", type=int, default=17)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--model-version",
+        default="weights-v1",
+    )
+    parser.add_argument(
+        "--direction-set-version",
+        default="directions-v1",
+    )
     args = parser.parse_args()
     print(
         export_onnx(
@@ -189,6 +202,8 @@ def main() -> None:
             (ROOT / args.output).resolve(),
             args.opset,
             args.force,
+            args.model_version,
+            args.direction_set_version,
         )
     )
 

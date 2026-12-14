@@ -254,8 +254,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             ).tolist(),
         }
     top1 = verified[0]
+    model_metadata = runtime.metadata
     result = {
-        "schema_version": "fastpose_cli_v1",
+        "schema_version": 1,
         "status": "ok" if recommended is not None else "no_solution",
         "case_id": f"{mesh_path.stem}__{query['query_id']}",
         "job_id": mesh_path.stem,
@@ -276,7 +277,29 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "model": {
             "path": str(model_path),
             "sha256": runtime.model_sha256,
-            "metadata": runtime.metadata,
+            "version": model_metadata.get(
+                "model_version", "weights-v1"
+            ),
+            "checkpoint_config_name": model_metadata.get(
+                "checkpoint_config_name", ""
+            ),
+            "checkpoint_sha256": model_metadata.get(
+                "checkpoint_sha256", ""
+            ),
+            "metadata": model_metadata,
+        },
+        "direction_set": {
+            "version": model_metadata.get(
+                "direction_set_version", "directions-v1"
+            ),
+            "count": int(
+                model_metadata.get(
+                    "direction_count", runtime.direction_count
+                )
+            ),
+            "sha256": model_metadata.get(
+                "direction_set_sha256", ""
+            ),
         },
         "process": {
             "material": args.material,
@@ -310,6 +333,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             ],
             "directions": [
                 item["build_up"] for item in top_candidates
+            ],
+            "score": [
+                float(item["predicted_area_score"])
+                for item in top_candidates
+            ],
+            "predicted_violation_probability": [
+                float(item["predicted_violation_probability"])
+                for item in top_candidates
             ],
             "top_k": top_candidates,
         },
@@ -412,7 +443,7 @@ def main() -> int:
         output_dir = args.output_dir.resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
         error = {
-            "schema_version": "fastpose_cli_v1",
+            "schema_version": 1,
             "status": "error",
             "error": {
                 "type": type(exc).__name__,

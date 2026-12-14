@@ -14,7 +14,6 @@ operations belong to the full support proxy and the inference-time query filter.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from typing import Any
 
 import numpy as np
@@ -41,6 +40,14 @@ except ModuleNotFoundError:
         merge_annotations,
         reclassify_features_for_build_direction,
     )
+
+try:
+    from tools import native_raster as _native_raster
+except Exception:  # pragma: no cover - direct script imports
+    try:
+        import native_raster as _native_raster
+    except Exception:
+        _native_raster = None
 
 
 @dataclass(frozen=True)
@@ -116,9 +123,20 @@ def rasterize_projected_union(
         )
 
     projected = np.asarray(triangles, dtype=np.float64)[indices, :, :2]
-    cell_indices = np.floor(projected / float(cell_size_mm)).astype(np.int64)
-    minimum = cell_indices.reshape(-1, 2).min(axis=0)
-    maximum = cell_indices.reshape(-1, 2).max(axis=0)
+    flat_projected = projected.reshape(-1, 2)
+    # Reductions along a 2-wide trailing axis are pathologically slow in NumPy;
+    # one-dimensional column reductions are ~60x faster here.
+    xs = flat_projected[:, 0]
+    ys = flat_projected[:, 1]
+    cell = float(cell_size_mm)
+    minimum = np.array(
+        [np.floor(xs.min() / cell), np.floor(ys.min() / cell)],
+        dtype=np.int64,
+    )
+    maximum = np.array(
+        [np.floor(xs.max() / cell), np.floor(ys.max() / cell)],
+        dtype=np.int64,
+    )
     width, height = (maximum - minimum + 1).tolist()
     if width * height > max_cells:
         raise ValueError(
@@ -126,108 +144,208 @@ def rasterize_projected_union(
             f"above the configured limit {max_cells}; increase cell size"
         )
 
-    # Build one or more x intervals for each raster row from every projected
-    # triangle, then merge the intervals per row. This samples cell centers and
-    # avoids Pillow's boundary expansion when a mesh contains thousands of very
-    # small adjacent triangles.
-    intervals_by_row: list[list[tuple[int, int]]] = [[] for _ in range(int(height))]
-    tolerance = 1e-10
-    for triangle in projected:
-        cross = (
-            (triangle[1, 0] - triangle[0, 0])
-            * (triangle[2, 1] - triangle[0, 1])
-            - (triangle[1, 1] - triangle[0, 1])
-            * (triangle[2, 0] - triangle[0, 0])
+    if _native_raster is not None:
+        native = _native_raster.rasterize(
+            projected,
+            float(cell_size_mm),
+            minimum,
+            maximum,
         )
-        if abs(float(cross)) <= 1e-12:
-            continue
-        y_min = float(triangle[:, 1].min())
-        y_max = float(triangle[:, 1].max())
-        row_start = int(math.ceil(y_min / float(cell_size_mm) - 0.5 - tolerance))
-        row_end = int(math.floor(y_max / float(cell_size_mm) - 0.5 + tolerance))
-        row_start = max(row_start, int(minimum[1]))
-        row_end = min(row_end, int(maximum[1]))
-        if row_start > row_end:
-            continue
-        row_indices = np.arange(row_start, row_end + 1, dtype=np.int64)
-        y_centers = (row_indices + 0.5) * float(cell_size_mm)
-        x_lower = np.full(len(row_indices), np.inf, dtype=np.float64)
-        x_upper = np.full(len(row_indices), -np.inf, dtype=np.float64)
-        for first, second in (
-            (triangle[0], triangle[1]),
-            (triangle[1], triangle[2]),
-            (triangle[2], triangle[0]),
-        ):
-            delta_y = float(second[1] - first[1])
-            if abs(delta_y) <= tolerance:
-                continue
-            edge_low = min(float(first[1]), float(second[1]))
-            edge_high = max(float(first[1]), float(second[1]))
-            active = (
-                (y_centers >= edge_low - tolerance)
-                & (y_centers <= edge_high + tolerance)
-            )
-            if np.any(active):
-                ratio = (y_centers[active] - float(first[1])) / delta_y
-                x_values = float(first[0]) + ratio * float(second[0] - first[0])
-                active_indices = np.flatnonzero(active)
-                x_lower[active_indices] = np.minimum(
-                    x_lower[active_indices], x_values
-                )
-                x_upper[active_indices] = np.maximum(
-                    x_upper[active_indices], x_values
-                )
-        valid_rows = np.isfinite(x_lower) & np.isfinite(x_upper)
-        for offset in np.flatnonzero(valid_rows):
-            column_start = int(math.ceil(
-                x_lower[offset] / float(cell_size_mm) - 0.5 - tolerance
-            ))
-            column_end = int(math.floor(
-                x_upper[offset] / float(cell_size_mm) - 0.5 + tolerance
-            ))
-            column_start = max(column_start, int(minimum[0]))
-            column_end = min(column_end, int(maximum[0]))
-            if column_start > column_end:
-                continue
-            row_index = int(row_indices[offset])
-            intervals_by_row[row_index - int(minimum[1])].append(
-                (column_start, column_end)
+        if native is not None:
+            occupied, covered_cells = native
+            return ProjectedAreaMask(
+                occupied=occupied,
+                area_mm2=float(
+                    covered_cells * float(cell_size_mm) ** 2
+                ),
+                cell_size_mm=float(cell_size_mm),
+                minimum_cell_x=int(minimum[0]),
+                minimum_cell_y=int(minimum[1]),
             )
 
-    covered_cells = 0
-    for intervals in intervals_by_row:
-        if not intervals:
-            continue
-        intervals.sort()
-        start, end = intervals[0]
-        for next_start, next_end in intervals[1:]:
-            if next_start <= end + 1:
-                end = max(end, next_end)
-            else:
-                covered_cells += end - start + 1
-                start, end = next_start, next_end
-        covered_cells += end - start + 1
-    occupied = np.zeros((int(width), int(height)), dtype=bool)
+    # Build one x interval per (triangle, raster row) by sampling cell centers,
+    # then merge the intervals per row. The work is vectorised over all
+    # triangles because high-polygon meshes otherwise spend seconds in
+    # per-triangle Python loops.
+    tolerance = 1e-10
+    cell = float(cell_size_mm)
+    first_vertex = projected[:, 0, :]
+    second_vertex = projected[:, 1, :]
+    third_vertex = projected[:, 2, :]
+    cross = (
+        (second_vertex[:, 0] - first_vertex[:, 0])
+        * (third_vertex[:, 1] - first_vertex[:, 1])
+        - (second_vertex[:, 1] - first_vertex[:, 1])
+        * (third_vertex[:, 0] - first_vertex[:, 0])
+    )
+    keep = np.abs(cross) > 1e-12
+    if not keep.any():
+        return ProjectedAreaMask(
+            occupied=np.zeros((int(width), int(height)), dtype=bool),
+            area_mm2=0.0,
+            cell_size_mm=cell,
+            minimum_cell_x=int(minimum[0]),
+            minimum_cell_y=int(minimum[1]),
+        )
+    first_vertex = first_vertex[keep]
+    second_vertex = second_vertex[keep]
+    third_vertex = third_vertex[keep]
+
+    y_min = np.minimum(
+        np.minimum(first_vertex[:, 1], second_vertex[:, 1]),
+        third_vertex[:, 1],
+    )
+    y_max = np.maximum(
+        np.maximum(first_vertex[:, 1], second_vertex[:, 1]),
+        third_vertex[:, 1],
+    )
+    row_start = np.ceil(y_min / cell - 0.5 - tolerance).astype(np.int64)
+    row_end = np.floor(y_max / cell - 0.5 + tolerance).astype(np.int64)
+    np.maximum(row_start, int(minimum[1]), out=row_start)
+    np.minimum(row_end, int(maximum[1]), out=row_end)
+    rows_per_triangle = row_end - row_start + 1
+    spans_rows = rows_per_triangle > 0
+    first_vertex = first_vertex[spans_rows]
+    second_vertex = second_vertex[spans_rows]
+    third_vertex = third_vertex[spans_rows]
+    rows_per_triangle = rows_per_triangle[spans_rows]
+    row_start = row_start[spans_rows]
+    if not len(rows_per_triangle):
+        return ProjectedAreaMask(
+            occupied=np.zeros((int(width), int(height)), dtype=bool),
+            area_mm2=0.0,
+            cell_size_mm=cell,
+            minimum_cell_x=int(minimum[0]),
+            minimum_cell_y=int(minimum[1]),
+        )
+
+    total = int(rows_per_triangle.sum())
+    triangle_of_row = np.repeat(
+        np.arange(len(rows_per_triangle), dtype=np.int64),
+        rows_per_triangle,
+    )
+    group_offsets = np.repeat(
+        np.cumsum(rows_per_triangle) - rows_per_triangle,
+        rows_per_triangle,
+    )
+    row_indices = (
+        np.arange(total, dtype=np.int64)
+        - group_offsets
+        + np.repeat(row_start, rows_per_triangle)
+    )
+    y_centers = (row_indices + 0.5) * cell
+
+    x_lower = np.full(total, np.inf, dtype=np.float64)
+    x_upper = np.full(total, -np.inf, dtype=np.float64)
+    vertices = (first_vertex, second_vertex, third_vertex)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for edge in range(3):
+            first = vertices[edge][triangle_of_row]
+            second = vertices[(edge + 1) % 3][triangle_of_row]
+            delta_y = second[:, 1] - first[:, 1]
+            edge_low = np.minimum(first[:, 1], second[:, 1])
+            edge_high = np.maximum(first[:, 1], second[:, 1])
+            active = (
+                (np.abs(delta_y) > tolerance)
+                & (y_centers >= edge_low - tolerance)
+                & (y_centers <= edge_high + tolerance)
+            )
+            x_values = (
+                first[:, 0]
+                + (y_centers - first[:, 1])
+                / delta_y
+                * (second[:, 0] - first[:, 0])
+            )
+            np.minimum(
+                x_lower, x_values, out=x_lower, where=active
+            )
+            np.maximum(
+                x_upper, x_values, out=x_upper, where=active
+            )
+
+    valid_rows = np.isfinite(x_lower) & np.isfinite(x_upper)
+    if not valid_rows.any():
+        return ProjectedAreaMask(
+            occupied=np.zeros((int(width), int(height)), dtype=bool),
+            area_mm2=0.0,
+            cell_size_mm=cell,
+            minimum_cell_x=int(minimum[0]),
+            minimum_cell_y=int(minimum[1]),
+        )
+    row_indices = row_indices[valid_rows]
+    x_lower = x_lower[valid_rows]
+    x_upper = x_upper[valid_rows]
+
+    column_start = np.ceil(
+        x_lower / cell - 0.5 - tolerance
+    ).astype(np.int64)
+    column_end = np.floor(
+        x_upper / cell - 0.5 + tolerance
+    ).astype(np.int64)
+    np.maximum(column_start, int(minimum[0]), out=column_start)
+    np.minimum(column_end, int(maximum[0]), out=column_end)
+    covers_columns = column_start <= column_end
+    row_indices = row_indices[covers_columns]
+    column_start = column_start[covers_columns]
+    column_end = column_end[covers_columns]
+    if not len(row_indices):
+        return ProjectedAreaMask(
+            occupied=np.zeros((int(width), int(height)), dtype=bool),
+            area_mm2=0.0,
+            cell_size_mm=cell,
+            minimum_cell_x=int(minimum[0]),
+            minimum_cell_y=int(minimum[1]),
+        )
+
+    # Sort intervals by row then start; the running maximum of the end column
+    # gives the union width without materialising every covered cell.
+    row_offset = row_indices - int(minimum[1])
+    order = np.lexsort((column_start, row_offset))
+    row_offset = row_offset[order]
+    column_start = column_start[order]
+    column_end = column_end[order]
+    row_scale = np.int64(width + 2)
+    reach = (
+        np.maximum.accumulate(column_end + row_offset * row_scale)
+        - row_offset * row_scale
+    )
+    previous_reach = np.empty_like(reach)
+    previous_reach[1:] = reach[:-1]
+    row_changed = np.empty(len(reach), dtype=bool)
+    row_changed[0] = True
+    row_changed[1:] = row_offset[1:] != row_offset[:-1]
+    previous_reach[row_changed] = column_start[row_changed] - 1
+    new_start = np.maximum(column_start, previous_reach + 1)
+    contribution = np.maximum(column_end - new_start + 1, 0)
+    covered_cells = int(contribution.sum())
+
     # The mask itself is used only for the selected best direction's diagnostic
-    # image. Reusing the merged intervals avoids a second triangle sweep.
-    for row_offset, intervals in enumerate(intervals_by_row):
-        if not intervals:
-            continue
-        intervals.sort()
-        start, end = intervals[0]
-        for next_start, next_end in intervals[1:]:
-            if next_start <= end + 1:
-                end = max(end, next_end)
-            else:
-                occupied[
-                    start - int(minimum[0]):end - int(minimum[0]) + 1,
-                    row_offset,
-                ] = True
-                start, end = next_start, next_end
-        occupied[
-            start - int(minimum[0]):end - int(minimum[0]) + 1,
-            row_offset,
-        ] = True
+    # image. Fill it in bounded chunks so pathological grids cannot allocate a
+    # second full-size intermediate.
+    occupied_by_row = np.zeros((int(height), int(width)), dtype=bool)
+    flat_view = occupied_by_row.reshape(-1)
+    filled = contribution > 0
+    run_start = new_start[filled] - int(minimum[0])
+    run_row = row_offset[filled]
+    run_length = contribution[filled]
+    cumulative = np.cumsum(run_length)
+    chunk_limit = 2_000_000
+    offset = 0
+    while offset < len(run_length):
+        before = int(cumulative[offset - 1]) if offset else 0
+        stop = int(np.searchsorted(cumulative, before + chunk_limit, side="right"))
+        stop = max(stop, offset + 1)
+        lengths = run_length[offset:stop]
+        flat = np.repeat(
+            run_row[offset:stop] * width + run_start[offset:stop],
+            lengths,
+        )
+        flat += np.arange(int(lengths.sum()), dtype=np.int64) - np.repeat(
+            np.cumsum(lengths) - lengths, lengths
+        )
+        flat_view[flat] = True
+        offset = stop
+    occupied = np.ascontiguousarray(occupied_by_row.T)
     return ProjectedAreaMask(
         occupied=occupied,
         area_mm2=float(covered_cells * float(cell_size_mm) ** 2),

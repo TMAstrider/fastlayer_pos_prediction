@@ -38,7 +38,8 @@ for dll_name in runtime_dll_names:
 analysis = Analysis(
     [str(ROOT / "scripts" / "run_fastpose_exe.py")],
     pathex=[str(ROOT)],
-    binaries=runtime_binaries,
+    binaries=runtime_binaries
+    + [(str(ROOT / "native" / "raster_union.dll"), "native")],
     datas=[
         (
             str(ROOT / "configs" / "support_rules_v0.json"),
@@ -61,7 +62,6 @@ analysis = Analysis(
         "scipy.*.tests",
     ],
     noarchive=False,
-    optimize=1,
 )
 pyz = PYZ(analysis.pure)
 
