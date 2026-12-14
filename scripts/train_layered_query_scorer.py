@@ -7,7 +7,9 @@ Differences from ``train_query_conditioned.py``:
 * the model predicts three values per direction: area score, violation
   logit, and nonnegative violation area;
 * ranking is lexicographic: violation area first (with a tolerance), then
-  support area.
+  support area;
+* ``--freeze-area`` implements the two-stage recipe: load a stage-1 area
+  backbone, freeze it, and train only the query and violation-area heads.
 """
 from __future__ import annotations
 
@@ -264,7 +266,11 @@ def build_example_tensors(
         stop = int(part["query_point_offsets"][query_index + 1])
         selected_query_points = part["query_point_indices"][start:stop]
         query_masks[row, np.isin(selected, selected_query_points), 0] = 1.0
-        areas[row] = part["areas"]
+        # Match ExampleCache: per-part normalisation keeps the logged area
+        # loss comparable across parts of different sizes.
+        log_area = np.log1p(part["areas"])
+        spread = max(float(log_area.std()), 1e-3)
+        areas[row] = (log_area - log_area.mean()) / spread
         protected_targets[row] = part["protected_areas"][query_index]
         violation_targets[row] = (
             part["protected_areas"][query_index] > 0
@@ -454,6 +460,16 @@ def train_model(
     device: torch.device,
 ) -> tuple[PointDirectionInteractionScorer, dict[str, Any]]:
     """Train the area and violation heads."""
+    score_head_style = "linear"
+    init_state = None
+    if arguments.init_model:
+        checkpoint = torch.load(arguments.init_model, map_location="cpu")
+        init_state = checkpoint.get("model_state_dict", checkpoint)
+        # Stage-1 checkpoints written by tools/train_pointnet_direction_scorer
+        # use an MLP score head. Keep that head so the trained area ranking is
+        # preserved bit-exactly instead of being re-initialised.
+        if any(key.startswith("score_head.0.") for key in init_state):
+            score_head_style = "mlp"
     model = PointDirectionInteractionScorer(
         point_channels=6,
         point_embedding_dim=arguments.point_dim,
@@ -467,14 +483,43 @@ def train_model(
         query_support_angle_deg=45.0,
         enable_violation_area_head=True,
         violation_area_hidden_dim=arguments.query_hidden_dim,
+        score_head_style=score_head_style,
     ).to(device)
-    if arguments.init_model:
-        state = torch.load(arguments.init_model, map_location=device)
-        state = state.get("model_state_dict", state)
-        missing, unexpected = model.load_state_dict(state, strict=False)
-        print(f"loaded init: missing={len(missing)} unexpected={len(unexpected)}")
+    if init_state is not None:
+        incompatible = model.load_state_dict(init_state, strict=False)
+        missing = [k for k in incompatible.missing_keys
+                   if not k.startswith(("query_head.", "violation_area_head."))]
+        if missing or incompatible.unexpected_keys:
+            raise RuntimeError(
+                f"area checkpoint mismatch: missing={missing} "
+                f"unexpected={list(incompatible.unexpected_keys)}"
+            )
+        print(
+            f"loaded init: {arguments.init_model} "
+            f"(score_head_style={score_head_style})",
+            flush=True,
+        )
+    if arguments.freeze_area:
+        trainable_prefixes = ("query_head.", "violation_area_head.")
+        trainable = []
+        for name, parameter in model.named_parameters():
+            parameter.requires_grad = name.startswith(trainable_prefixes)
+            if parameter.requires_grad:
+                trainable.append(parameter)
+        if not trainable:
+            raise RuntimeError("freeze_area selected no trainable parameters")
+        model.eval()
+        # BatchNorm running statistics belong to the frozen area backbone.
+        # They must not be updated by the query-head training batches.
+        for module in model.modules():
+            if isinstance(module, torch.nn.BatchNorm1d):
+                module.momentum = 0.0
+        print(
+            f"frozen area backbone; trainable tensors={len(trainable)}",
+            flush=True,
+        )
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        trainable if arguments.freeze_area else model.parameters(),
         lr=arguments.learning_rate,
         weight_decay=arguments.weight_decay,
     )
@@ -490,13 +535,24 @@ def train_model(
         for part_index, part in enumerate(validation_parts)
         for query_index in range(len(part["query_ids"]))
     ] if validation_parts else []
-    cache = ExampleCache(train_parts, train_examples, arguments.point_count)
+    cache = (
+        ExampleCache(train_parts, train_examples, arguments.point_count)
+        if arguments.cache_examples
+        else None
+    )
     history = []
     best_score = -float("inf")
     best_state = None
     patience_left = arguments.patience
     for epoch in range(arguments.epochs):
         model.train()
+        if arguments.freeze_area:
+            # Keep dropout and BatchNorm statistics of the frozen backbone in
+            # inference mode; only the query heads see training mode. LayerNorm
+            # has no running state, so this leaves the area ranking unchanged.
+            for module in model.modules():
+                if isinstance(module, (torch.nn.BatchNorm1d, torch.nn.Dropout)):
+                    module.eval()
         order = list(range(len(train_examples)))
         random.Random(arguments.seed + epoch).shuffle(order)
         losses, area_losses, pair_losses, bce_losses, reg_losses = [], [], [], [], []
@@ -514,9 +570,19 @@ def train_model(
             if len(batch_rows) > arguments.max_queries_per_step:
                 batch_rows = batch_rows[:arguments.max_queries_per_step]
             examples = [train_examples[row] for row in batch_rows]
-            tensors = cache.tensors(
-                batch_rows, device, augment=True, generator=generator
-            )
+            if cache is not None:
+                tensors = cache.tensors(
+                    batch_rows, device, augment=True, generator=generator
+                )
+            else:
+                tensors = build_example_tensors(
+                    train_parts,
+                    [train_examples[row] for row in batch_rows],
+                    arguments.point_count,
+                    device,
+                    augment=True,
+                    generator=generator,
+                )
             points, directions, masks, violation, protected, areas = tensors
             optimizer.zero_grad(set_to_none=True)
             area_pred, logit_pred, violation_area_pred = forward_grouped(
@@ -562,6 +628,13 @@ def train_model(
                 + arguments.bce_loss_weight * bce_loss
                 + arguments.reg_loss_weight * reg_loss
             )
+            if arguments.freeze_area:
+                # The area backbone is frozen; only the query heads receive
+                # gradient. Area terms are still logged for monitoring.
+                loss = (
+                    arguments.bce_loss_weight * bce_loss
+                    + arguments.reg_loss_weight * reg_loss
+                )
             loss.backward()
             total = float(loss.detach())
             area_losses.append(float(area_loss.detach()))
@@ -636,12 +709,26 @@ def main() -> None:
     parser.add_argument("--test-dir", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--init-model", type=Path)
+    parser.add_argument(
+        "--freeze-area", action="store_true",
+        help=(
+            "Freeze everything except query_head and violation_area_head. "
+            "Requires --init-model; area/pair losses are logged only."
+        ),
+    )
     parser.add_argument("--name", default="layered_query_scorer")
     parser.add_argument("--point-count", type=int, default=4096)
     parser.add_argument("--point-dim", type=int, default=128)
     parser.add_argument("--query-hidden-dim", type=int, default=64)
     parser.add_argument("--query-point-pool", action="store_true")
     parser.add_argument("--batch-examples", type=int, default=8)
+    parser.add_argument(
+        "--no-cache-examples", dest="cache_examples", action="store_false",
+        help=(
+            "Skip the per-epoch CPU tensor cache. Use when host memory is "
+            "contended; trades step time for a much smaller resident set."
+        ),
+    )
     parser.add_argument(
         "--max-queries-per-step", type=int, default=8,
         help="cap on queries sharing one geometry encoding per step",

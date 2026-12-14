@@ -29,6 +29,7 @@ class PointDirectionInteractionScorer(nn.Module):
         query_area_hidden_dim: int = 64,
         enable_violation_area_head: bool = False,
         violation_area_hidden_dim: int = 64,
+        score_head_style: str = "linear",
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -43,11 +44,14 @@ class PointDirectionInteractionScorer(nn.Module):
             or conditioning_stages < 1
         ):
             raise ValueError("Direction, chunk and head dimensions must be positive")
+        if score_head_style not in {"linear", "mlp"}:
+            raise ValueError("score_head_style must be 'linear' or 'mlp'")
         self.candidate_chunk_size = candidate_chunk_size
         self.conditioning_stages = int(conditioning_stages)
         self.query_point_pool = query_point_pool
         self.query_area_hidden_dim = int(query_area_hidden_dim)
         self.query_support_angle_feature = query_support_angle_feature
+        self.score_head_style = score_head_style
         if not 0.0 < query_support_angle_deg < 90.0:
             raise ValueError("query support angle must be between zero and 90 degrees")
         self.query_support_angle_deg = float(query_support_angle_deg)
@@ -110,13 +114,24 @@ class PointDirectionInteractionScorer(nn.Module):
             nn.init.zeros_(residual_refine[-1].bias)
             self.extra_condition_refines.append(residual_refine)
         self.salience_head = nn.Linear(interaction_hidden_dim, 1)
-        # Normalise the pooled representation before the linear map so the
-        # head can express direction differences regardless of the part's
-        # feature magnitude. A deep MLP here tended to collapse toward a
-        # per-part constant.
         representation_dim = direction_hidden_dim + 2 * interaction_hidden_dim
-        self.score_norm = nn.LayerNorm(representation_dim)
-        self.score_head = nn.Linear(representation_dim, 1)
+        if score_head_style == "mlp":
+            # Legacy head written by tools/train_pointnet_direction_scorer.py.
+            # Kept so a stage-2 query run can load a stage-1 area checkpoint
+            # bit-exactly instead of silently dropping the trained head.
+            self.score_head = nn.Sequential(
+                nn.Linear(representation_dim, 128),
+                nn.SiLU(inplace=True),
+                nn.LayerNorm(128),
+                nn.Dropout(dropout),
+                nn.Linear(128, 64),
+                nn.SiLU(inplace=True),
+                nn.Linear(64, 1),
+            )
+        else:
+            # A deep MLP here tended to collapse toward a per-part constant,
+            # so the current head is a single linear map.
+            self.score_head = nn.Linear(representation_dim, 1)
         representation_dim = (
             direction_hidden_dim + 2 * interaction_hidden_dim
         )
