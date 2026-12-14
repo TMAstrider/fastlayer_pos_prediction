@@ -110,18 +110,13 @@ class PointDirectionInteractionScorer(nn.Module):
             nn.init.zeros_(residual_refine[-1].bias)
             self.extra_condition_refines.append(residual_refine)
         self.salience_head = nn.Linear(interaction_hidden_dim, 1)
-        self.score_head = nn.Sequential(
-            nn.Linear(
-                direction_hidden_dim + 2 * interaction_hidden_dim,
-                128,
-            ),
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(128),
-            nn.Dropout(dropout),
-            nn.Linear(128, 64),
-            nn.SiLU(inplace=True),
-            nn.Linear(64, 1),
-        )
+        # Normalise the pooled representation before the linear map so the
+        # head can express direction differences regardless of the part's
+        # feature magnitude. A deep MLP here tended to collapse toward a
+        # per-part constant.
+        representation_dim = direction_hidden_dim + 2 * interaction_hidden_dim
+        self.score_norm = nn.LayerNorm(representation_dim)
+        self.score_head = nn.Linear(representation_dim, 1)
         representation_dim = (
             direction_hidden_dim + 2 * interaction_hidden_dim
         )

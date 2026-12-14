@@ -207,8 +207,13 @@ class ExampleCache:
             points[row, :, 3:] = part["normals"][selected]
             directions[row] = part["directions"]
             masks[row, :, 0] = self.masks[(part_index, query_index)]
-            areas[row] = part["areas"]
-            protected[row] = part["protected_areas"][query_index]
+            # Per-part normalization: the head should learn "which direction
+            # is better for this part", not the absolute size of the part.
+            log_area = np.log1p(part["areas"])
+            spread = max(float(log_area.std()), 1e-3)
+            areas[row] = (log_area - log_area.mean()) / spread
+            log_protected = np.log1p(part["protected_areas"][query_index])
+            protected[row] = log_protected
             violation[row] = (
                 part["protected_areas"][query_index] > 0
             ).astype(np.float32)
@@ -337,12 +342,14 @@ def evaluate_ranking(
         ))
         # lexsort sorts by last key first; rebuild explicitly instead.
         satisfies = predicted_violation <= tolerance
+        # ``score_head`` is trained so that a HIGHER score means LESS support
+        # area, so sort descending. Violation area is still ascending.
         order = np.concatenate([
             np.flatnonzero(satisfies)[
-                np.argsort(predicted_area[satisfies], kind="stable")
+                np.argsort(-predicted_area[satisfies], kind="stable")
             ],
             np.flatnonzero(~satisfies)[
-                np.lexsort((predicted_area[~satisfies], predicted_violation[~satisfies]))
+                np.lexsort((-predicted_area[~satisfies], predicted_violation[~satisfies]))
             ],
         ])
         actual_feasible = part["feasible"][query_index]
@@ -492,7 +499,8 @@ def train_model(
         model.train()
         order = list(range(len(train_examples)))
         random.Random(arguments.seed + epoch).shuffle(order)
-        losses, area_losses, bce_losses, reg_losses = [], [], [], []
+        losses, area_losses, pair_losses, bce_losses, reg_losses = [], [], [], [], []
+        score_stds: list[float] = []
         # One step per part: all queries of that part share the geometry
         # encoding, which is ~3.6x cheaper than scoring them one by one.
         rows_by_part: dict[int, list[int]] = {}
@@ -515,8 +523,28 @@ def train_model(
                 model, points[:1], directions[:1], masks
             )
             area_loss = F.mse_loss(
-                area_pred, torch.log1p(areas[:1].expand(len(examples), -1))
+                area_pred, areas[:1].expand(len(examples), -1)
             )
+            # Pairwise ranking loss on the same part's directions: the head
+            # must order directions, which a constant output cannot satisfy.
+            target_area = areas[0]
+            direction_count = target_area.shape[-1]
+            left = torch.randint(0, direction_count, (arguments.pairs_per_step,), device=device)
+            right = torch.randint(0, direction_count, (arguments.pairs_per_step,), device=device)
+            valid = target_area[left] != target_area[right]
+            if valid.any():
+                left, right = left[valid], right[valid]
+                should_left_be_higher = (target_area[left] < target_area[right]).float()
+                margin = (target_area[right] - target_area[left]).abs()
+                pair_loss = F.binary_cross_entropy_with_logits(
+                    (area_pred[0, left] - area_pred[0, right]) * arguments.pair_scale,
+                    should_left_be_higher,
+                    reduction="none",
+                )
+                # Weight harder pairs (bigger area gap) more.
+                pair_loss = (pair_loss * (1.0 + margin)).mean()
+            else:
+                pair_loss = torch.zeros((), device=device)
             bce_loss = F.binary_cross_entropy_with_logits(
                 logit_pred, violation
             )
@@ -524,18 +552,21 @@ def train_model(
             if positive.any():
                 reg_loss = F.smooth_l1_loss(
                     torch.log1p(violation_area_pred[positive]),
-                    torch.log1p(protected[positive]),
+                    protected[positive],
                 )
             else:
                 reg_loss = torch.zeros((), device=device)
             loss = (
                 arguments.area_loss_weight * area_loss
+                + arguments.pair_loss_weight * pair_loss
                 + arguments.bce_loss_weight * bce_loss
                 + arguments.reg_loss_weight * reg_loss
             )
             loss.backward()
             total = float(loss.detach())
             area_losses.append(float(area_loss.detach()))
+            pair_losses.append(float(pair_loss.detach()))
+            score_stds.append(float(area_pred[0].std().detach()))
             bce_losses.append(float(bce_loss.detach()))
             reg_losses.append(float(reg_loss.detach()))
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -559,6 +590,8 @@ def train_model(
                 "epoch": epoch,
                 "train_loss": float(np.mean(losses)),
                 "area_loss": float(np.mean(area_losses)),
+                "pair_loss": float(np.mean(pair_losses)),
+                "score_std": float(np.mean(score_stds)),
                 "bce_loss": float(np.mean(bce_losses)),
                 "reg_loss": float(np.mean(reg_losses)),
                 **{f"val_{k}": v for k, v in metrics.items()},
@@ -570,6 +603,12 @@ def train_model(
                     k: v.detach().cpu().clone() for k, v in model.state_dict().items()
                 }
                 patience_left = arguments.patience
+                # Save immediately so intermediate analysis can load it.
+                arguments.output_dir.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {"model_state_dict": best_state, "epoch": epoch},
+                    arguments.output_dir / "best_model.pt",
+                )
             else:
                 patience_left -= 1
                 if patience_left <= 0:
@@ -579,6 +618,8 @@ def train_model(
                 "epoch": epoch,
                 "train_loss": float(np.mean(losses)),
                 "area_loss": float(np.mean(area_losses)),
+                "pair_loss": float(np.mean(pair_losses)),
+                "score_std": float(np.mean(score_stds)),
                 "bce_loss": float(np.mean(bce_losses)),
                 "reg_loss": float(np.mean(reg_losses)),
             })
@@ -607,11 +648,14 @@ def main() -> None:
     )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--patience", type=int, default=6)
-    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--learning-rate", type=float, default=3e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--area-loss-weight", type=float, default=0.05)
+    parser.add_argument("--area-loss-weight", type=float, default=0.0)
     parser.add_argument("--bce-loss-weight", type=float, default=0.25)
     parser.add_argument("--reg-loss-weight", type=float, default=1.0)
+    parser.add_argument("--pair-loss-weight", type=float, default=4.0)
+    parser.add_argument("--pairs-per-step", type=int, default=4096)
+    parser.add_argument("--pair-scale", type=float, default=8.0)
     parser.add_argument("--area-tolerance-ratio", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=20261214)
     parser.add_argument("--device", default="auto")
