@@ -94,6 +94,26 @@ def load_layered_part(path: Path) -> dict[str, Any]:
         raise ValueError(f"invalid protected area shape in {path}")
     if arrays["query_point_offsets"].shape != (query_count + 1,):
         raise ValueError(f"invalid query offsets in {path}")
+    # Stage-1 area backbones are trained on centred, unit-radius clouds. The
+    # layered label files store raw millimetre coordinates, so normalise here
+    # to keep the frozen backbone numerically consistent with its training
+    # distribution. Without this the area head sees an out-of-distribution
+    # input and its ranking collapses.
+    points_q = arrays["points"]
+    normals_q = arrays["normals"]
+    center = points_q.mean(axis=0, keepdims=True)
+    radius = max(
+        float(np.linalg.norm(points_q - center, axis=1).max()),
+        1e-6,
+    )
+    arrays["points"] = ((points_q - center) / radius).astype(np.float32)
+    arrays["normals"] = (
+        normals_q
+        / np.maximum(
+            np.linalg.norm(normals_q, axis=1, keepdims=True),
+            1e-9,
+        )
+    ).astype(np.float32)
     return {
         "job_id": path.stem,
         "points": arrays["points"],
@@ -659,6 +679,14 @@ def train_model(
             score = (
                 metrics["top5_feasible_rate"] + 0.5 * metrics["top5_near_rate"]
             )
+            if arguments.selection_metric != "default":
+                value = float(metrics[arguments.selection_metric])
+                # Regret-style metrics are minimised; all others are rates.
+                score = (
+                    -value
+                    if arguments.selection_metric.endswith("regret_median")
+                    else value
+                )
             history.append({
                 "epoch": epoch,
                 "train_loss": float(np.mean(losses)),
@@ -744,6 +772,12 @@ def main() -> None:
     parser.add_argument("--pairs-per-step", type=int, default=4096)
     parser.add_argument("--pair-scale", type=float, default=8.0)
     parser.add_argument("--area-tolerance-ratio", type=float, default=0.01)
+    parser.add_argument(
+        "--selection-metric", default="default",
+        choices=["default", "top5_feasible_rate", "top5_near_rate",
+                 "top10_feasible_rate", "top10_near_rate", "area_regret_median"],
+        help="Validation metric used for checkpoint selection.",
+    )
     parser.add_argument("--seed", type=int, default=20261214)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--report-dir", type=Path)
