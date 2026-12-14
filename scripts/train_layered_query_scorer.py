@@ -110,6 +110,116 @@ def load_dataset(paths: list[Path]) -> list[dict[str, Any]]:
     return [load_layered_part(path) for path in paths]
 
 
+class ExampleCache:
+    """Precompute point selections and query masks per part.
+
+    Rebuilding 4096-point tensors and ``np.isin`` masks for every batch
+    dominates the step time; the selections only depend on (part, query), so
+    they are cached on CPU and sliced per batch.
+    """
+
+    def __init__(
+        self,
+        parts: list[dict[str, Any]],
+        examples: list[tuple[int, int]],
+        point_count: int,
+    ) -> None:
+        self.parts = parts
+        self.examples = examples
+        self.point_count = point_count
+        self.selected: dict[int, np.ndarray] = {}
+        self.masks: dict[tuple[int, int], np.ndarray] = {}
+        self._cpu_points: torch.Tensor | None = None
+        self._cpu_directions: torch.Tensor | None = None
+        self._cpu_masks: torch.Tensor | None = None
+        self._cpu_violation: torch.Tensor | None = None
+        self._cpu_protected: torch.Tensor | None = None
+        self._cpu_areas: torch.Tensor | None = None
+        for part_index, query_index in examples:
+            if part_index not in self.selected:
+                part = parts[part_index]
+                self.selected[part_index] = np.linspace(
+                    0, len(part["points"]) - 1, point_count, dtype=np.int64
+                )
+            key = (part_index, query_index)
+            if key not in self.masks:
+                part = parts[part_index]
+                selected = self.selected[part_index]
+                start = int(part["query_point_offsets"][query_index])
+                stop = int(part["query_point_offsets"][query_index + 1])
+                mask = np.zeros(point_count, dtype=np.float32)
+                mask[np.isin(selected, part["query_point_indices"][start:stop])] = 1.0
+                self.masks[key] = mask
+
+    def tensors(
+        self,
+        rows: list[int],
+        device: torch.device,
+        augment: bool = False,
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return cached CPU tensors sliced to ``rows`` and moved to ``device``."""
+        if self._cpu_points is None:
+            self._materialize()
+        points = self._cpu_points[rows].to(device, non_blocking=True)
+        directions = self._cpu_directions[rows].to(device, non_blocking=True)
+        masks = self._cpu_masks[rows].to(device, non_blocking=True)
+        violation = self._cpu_violation[rows].to(device, non_blocking=True)
+        protected = self._cpu_protected[rows].to(device, non_blocking=True)
+        areas = self._cpu_areas[rows].to(device, non_blocking=True)
+        if augment:
+            if generator is None:
+                raise ValueError("augmentation requires a generator")
+            examples = [self.examples[row] for row in rows]
+            part_indices = sorted(set(p for p, _ in examples))
+            rotations = random_rotations(len(part_indices), generator, device)
+            index_of = {p: i for i, p in enumerate(part_indices)}
+            rotation_per_row = torch.stack([
+                rotations[index_of[p]] for p, _ in examples
+            ])
+            points = points.clone()
+            points[:, :, :3] = torch.bmm(
+                points[:, :, :3], rotation_per_row.transpose(1, 2)
+            )
+            points[:, :, 3:] = torch.bmm(
+                points[:, :, 3:], rotation_per_row.transpose(1, 2)
+            )
+            directions = torch.bmm(
+                directions, rotation_per_row.transpose(1, 2)
+            )
+        return points, directions, masks, violation, protected, areas
+
+    def _materialize(self) -> None:
+        """Build one CPU tensor for the whole epoch."""
+        count = len(self.examples)
+        point_count = self.point_count
+        direction_count = len(self.parts[0]["directions"])
+        points = np.zeros((count, point_count, 6), dtype=np.float32)
+        directions = np.empty((count, direction_count, 3), dtype=np.float32)
+        masks = np.zeros((count, point_count, 1), dtype=np.float32)
+        violation = np.empty((count, direction_count), dtype=np.float32)
+        protected = np.empty((count, direction_count), dtype=np.float32)
+        areas = np.empty((count, direction_count), dtype=np.float32)
+        for row, (part_index, query_index) in enumerate(self.examples):
+            part = self.parts[part_index]
+            selected = self.selected[part_index]
+            points[row, :, :3] = part["points"][selected]
+            points[row, :, 3:] = part["normals"][selected]
+            directions[row] = part["directions"]
+            masks[row, :, 0] = self.masks[(part_index, query_index)]
+            areas[row] = part["areas"]
+            protected[row] = part["protected_areas"][query_index]
+            violation[row] = (
+                part["protected_areas"][query_index] > 0
+            ).astype(np.float32)
+        self._cpu_points = torch.from_numpy(points)
+        self._cpu_directions = torch.from_numpy(directions)
+        self._cpu_masks = torch.from_numpy(masks)
+        self._cpu_violation = torch.from_numpy(violation)
+        self._cpu_protected = torch.from_numpy(protected)
+        self._cpu_areas = torch.from_numpy(areas)
+
+
 def build_example_tensors(
     parts: list[dict[str, Any]],
     examples: list[tuple[int, int]],
@@ -373,6 +483,7 @@ def train_model(
         for part_index, part in enumerate(validation_parts)
         for query_index in range(len(part["query_ids"]))
     ] if validation_parts else []
+    cache = ExampleCache(train_parts, train_examples, arguments.point_count)
     history = []
     best_score = -float("inf")
     best_state = None
@@ -382,49 +493,51 @@ def train_model(
         order = list(range(len(train_examples)))
         random.Random(arguments.seed + epoch).shuffle(order)
         losses, area_losses, bce_losses, reg_losses = [], [], [], []
-        for start in range(0, len(order), arguments.batch_examples):
-            batch_rows = order[start:start + arguments.batch_examples]
+        # One step per part: all queries of that part share the geometry
+        # encoding, which is ~3.6x cheaper than scoring them one by one.
+        rows_by_part: dict[int, list[int]] = {}
+        for row in order:
+            part_index = train_examples[row][0]
+            rows_by_part.setdefault(part_index, []).append(row)
+        part_order = list(rows_by_part)
+        random.Random(arguments.seed + epoch).shuffle(part_order)
+        for part_index in part_order:
+            batch_rows = rows_by_part[part_index]
+            if len(batch_rows) > arguments.max_queries_per_step:
+                batch_rows = batch_rows[:arguments.max_queries_per_step]
             examples = [train_examples[row] for row in batch_rows]
-            tensors = build_example_tensors(
-                train_parts, examples, arguments.point_count, device,
-                augment=True, generator=generator,
+            tensors = cache.tensors(
+                batch_rows, device, augment=True, generator=generator
             )
             points, directions, masks, violation, protected, areas = tensors
             optimizer.zero_grad(set_to_none=True)
-            total = 0.0
-            for part_index in sorted(set(p for p, _ in examples)):
-                rows = [i for i, (p, _) in enumerate(examples) if p == part_index]
-                part_points = points[rows[0]:rows[0] + 1]
-                part_directions = directions[rows[0]:rows[0] + 1]
-                part_masks = masks[rows]
-                area_pred, logit_pred, violation_area_pred = forward_grouped(
-                    model, part_points, part_directions, part_masks
+            area_pred, logit_pred, violation_area_pred = forward_grouped(
+                model, points[:1], directions[:1], masks
+            )
+            area_loss = F.mse_loss(
+                area_pred, torch.log1p(areas[:1].expand(len(examples), -1))
+            )
+            bce_loss = F.binary_cross_entropy_with_logits(
+                logit_pred, violation
+            )
+            positive = protected > 0
+            if positive.any():
+                reg_loss = F.smooth_l1_loss(
+                    torch.log1p(violation_area_pred[positive]),
+                    torch.log1p(protected[positive]),
                 )
-                area_loss = F.mse_loss(
-                    area_pred,
-                    torch.log1p(areas[rows[0]].expand(len(rows), -1)),
-                )
-                bce_loss = F.binary_cross_entropy_with_logits(
-                    logit_pred, violation[rows]
-                )
-                positive = protected[rows] > 0
-                if positive.any():
-                    reg_loss = F.smooth_l1_loss(
-                        torch.log1p(violation_area_pred[positive]),
-                        torch.log1p(protected[rows][positive]),
-                    )
-                else:
-                    reg_loss = torch.zeros((), device=device)
-                loss = (
-                    arguments.area_loss_weight * area_loss
-                    + arguments.bce_loss_weight * bce_loss
-                    + arguments.reg_loss_weight * reg_loss
-                )
-                loss.backward()
-                total += float(loss.detach())
-                area_losses.append(float(area_loss.detach()))
-                bce_losses.append(float(bce_loss.detach()))
-                reg_losses.append(float(reg_loss.detach()))
+            else:
+                reg_loss = torch.zeros((), device=device)
+            loss = (
+                arguments.area_loss_weight * area_loss
+                + arguments.bce_loss_weight * bce_loss
+                + arguments.reg_loss_weight * reg_loss
+            )
+            loss.backward()
+            total = float(loss.detach())
+            area_losses.append(float(area_loss.detach()))
+            bce_losses.append(float(bce_loss.detach()))
+            reg_losses.append(float(reg_loss.detach()))
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
             losses.append(total)
@@ -488,6 +601,10 @@ def main() -> None:
     parser.add_argument("--query-hidden-dim", type=int, default=64)
     parser.add_argument("--query-point-pool", action="store_true")
     parser.add_argument("--batch-examples", type=int, default=8)
+    parser.add_argument(
+        "--max-queries-per-step", type=int, default=8,
+        help="cap on queries sharing one geometry encoding per step",
+    )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--patience", type=int, default=6)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
