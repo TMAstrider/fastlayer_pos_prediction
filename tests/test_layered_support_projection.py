@@ -5,6 +5,7 @@ import numpy as np
 from tools.layered_support_projection import (
     evaluate_layered_support_projection,
     layered_projection_area,
+    layered_projection_areas_multi,
 )
 
 
@@ -85,6 +86,37 @@ class LayeredSupportProjectionTests(unittest.TestCase):
         self.assertAlmostEqual(result.area_mm2, 3200.0, delta=8.0)
         self.assertAlmostEqual(
             result.protected_area_mm2, 1600.0, delta=4.0
+        )
+
+    def test_multi_query_protected_areas_share_one_rasterization(self):
+        triangles = np.array([
+            [[-20.0, -20.0, 1.0], [20.0, -20.0, 1.0], [20.0, 20.0, 1.0]],
+            [[-20.0, -20.0, 1.0], [20.0, 20.0, 1.0], [-20.0, 20.0, 1.0]],
+            [[-20.0, -20.0, 11.0], [20.0, -20.0, 11.0], [20.0, 20.0, 11.0]],
+            [[-20.0, -20.0, 11.0], [20.0, 20.0, 11.0], [-20.0, 20.0, 11.0]],
+        ])
+        masks = np.array([[1, 1, 0, 0], [0, 0, 1, 1]], dtype=bool)
+        area, union, protected = layered_projection_areas_multi(
+            triangles, np.arange(4), masks, cell_size_mm=2.0
+        )
+        self.assertAlmostEqual(area, 3200.0, delta=8.0)
+        self.assertAlmostEqual(union, 1600.0, delta=4.0)
+        self.assertEqual(len(protected), 2)
+        for value in protected:
+            self.assertAlmostEqual(value, 1600.0, delta=4.0)
+
+    def test_evaluate_reports_protected_areas_for_query_groups(self):
+        vertices, faces = stacked_plates([1.0, 11.0])
+        result = evaluate_layered_support_projection(
+            vertices,
+            faces,
+            limits(),
+            protected_face_index_groups=[np.array([0, 1])],
+            projection_grid_mm=2.0,
+        )
+        self.assertEqual(len(result["protected_areas"]), 1)
+        self.assertAlmostEqual(
+            result["protected_areas"][0], 1600.0, delta=4.0
         )
 
     def test_small_gap_merges_layers(self):

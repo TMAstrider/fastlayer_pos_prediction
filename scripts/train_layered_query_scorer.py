@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Train layered-area and continuous violation-area heads.
+
+Differences from ``train_query_conditioned.py``:
+* labels are ``layered_area_mm2`` and ``protected_area_mm2`` (mm^2), not
+  sampling counts;
+* the model predicts three values per direction: area score, violation
+  logit, and nonnegative violation area;
+* ranking is lexicographic: violation area first (with a tolerance), then
+  support area.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from models.query_conditioned import PointDirectionInteractionScorer
+
+try:
+    from tools.train_pointnet_direction_scorer import (
+        random_rotations,
+        seed_everything,
+    )
+except ModuleNotFoundError:
+    from train_pointnet_direction_scorer import (
+        random_rotations,
+        seed_everything,
+    )
+
+
+def discover_label_paths(directory: Path) -> list[Path]:
+    paths = sorted(directory.glob("*.npz"))
+    if not paths:
+        raise ValueError(f"no label files in {directory}")
+    return paths
+
+
+def load_layered_part(path: Path) -> dict[str, Any]:
+    """Load one layered label file."""
+    with np.load(path) as data:
+        required = {
+            "points", "normals", "directions",
+            "layered_area_mm2", "protected_area_mm2",
+            "query_point_offsets", "query_point_indices", "feasible",
+        }
+        missing = sorted(required - set(data.files))
+        if missing:
+            raise ValueError(f"{path} is missing arrays: {missing}")
+        point_count = len(data["points"])
+        direction_count = len(data["directions"])
+        query_count = len(data["protected_area_mm2"])
+        arrays = {
+            "points": np.asarray(data["points"], dtype=np.float32),
+            "normals": np.asarray(data["normals"], dtype=np.float32),
+            "directions": np.asarray(data["directions"], dtype=np.float32),
+            "areas": np.asarray(data["layered_area_mm2"], dtype=np.float32),
+            "protected_areas": np.asarray(
+                data["protected_area_mm2"], dtype=np.float32
+            ),
+            "feasible": np.asarray(data["feasible"], dtype=bool),
+            "query_point_offsets": np.asarray(
+                data["query_point_offsets"], dtype=np.int64
+            ),
+            "query_point_indices": np.asarray(
+                data["query_point_indices"], dtype=np.int64
+            ),
+        }
+        query_ids = (
+            np.asarray(data["query_ids"], str).tolist()
+            if "query_ids" in data.files
+            else [f"query_{i:03d}" for i in range(query_count)]
+        )
+    if arrays["points"].shape != arrays["normals"].shape:
+        raise ValueError(f"point/normal mismatch in {path}")
+    if arrays["areas"].shape != (direction_count,):
+        raise ValueError(f"invalid area shape in {path}")
+    if arrays["protected_areas"].shape != (query_count, direction_count):
+        raise ValueError(f"invalid protected area shape in {path}")
+    if arrays["query_point_offsets"].shape != (query_count + 1,):
+        raise ValueError(f"invalid query offsets in {path}")
+    return {
+        "job_id": path.stem,
+        "points": arrays["points"],
+        "normals": arrays["normals"],
+        "directions": arrays["directions"],
+        "areas": arrays["areas"],
+        "protected_areas": arrays["protected_areas"],
+        "feasible": arrays["feasible"],
+        "query_point_offsets": arrays["query_point_offsets"],
+        "query_point_indices": arrays["query_point_indices"],
+        "query_ids": query_ids,
+    }
+
+
+def load_dataset(paths: list[Path]) -> list[dict[str, Any]]:
+    return [load_layered_part(path) for path in paths]
+
+
+def build_example_tensors(
+    parts: list[dict[str, Any]],
+    examples: list[tuple[int, int]],
+    point_count: int,
+    device: torch.device,
+    augment: bool = False,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build (points, directions, masks, violation, protected, area) tensors."""
+    points = np.zeros((len(examples), point_count, 6), dtype=np.float32)
+    directions = np.empty(
+        (len(examples), len(parts[0]["directions"]), 3), dtype=np.float32
+    )
+    query_masks = np.zeros((len(examples), point_count, 1), dtype=np.float32)
+    violation_targets = np.empty(
+        (len(examples), len(parts[0]["directions"])), dtype=np.float32
+    )
+    protected_targets = np.empty_like(violation_targets)
+    areas = np.empty_like(violation_targets)
+    selected_by_part: dict[int, np.ndarray] = {}
+    for row, (part_index, query_index) in enumerate(examples):
+        part = parts[part_index]
+        if part_index not in selected_by_part:
+            if augment:
+                selected_by_part[part_index] = np.random.choice(
+                    len(part["points"]), point_count, replace=False
+                )
+            else:
+                selected_by_part[part_index] = np.linspace(
+                    0, len(part["points"]) - 1, point_count, dtype=np.int64
+                )
+        selected = selected_by_part[part_index]
+        points[row, :, :3] = part["points"][selected]
+        points[row, :, 3:] = part["normals"][selected]
+        directions[row] = part["directions"]
+        start = int(part["query_point_offsets"][query_index])
+        stop = int(part["query_point_offsets"][query_index + 1])
+        selected_query_points = part["query_point_indices"][start:stop]
+        query_masks[row, np.isin(selected, selected_query_points), 0] = 1.0
+        areas[row] = part["areas"]
+        protected_targets[row] = part["protected_areas"][query_index]
+        violation_targets[row] = (
+            part["protected_areas"][query_index] > 0
+        ).astype(np.float32)
+
+    points_tensor = torch.from_numpy(points).to(device)
+    direction_tensor = torch.from_numpy(directions).to(device)
+    mask_tensor = torch.from_numpy(query_masks).to(device)
+    violation_tensor = torch.from_numpy(violation_targets).to(device)
+    protected_tensor = torch.from_numpy(protected_targets).to(device)
+    area_tensor = torch.from_numpy(areas).to(device)
+    if augment:
+        if generator is None:
+            raise ValueError("augmentation requires a generator")
+        part_indices = sorted(set(p for p, _ in examples))
+        rotations = random_rotations(len(part_indices), generator, device)
+        index_of = {p: i for i, p in enumerate(part_indices)}
+        rotation_per_row = torch.stack([
+            rotations[index_of[p]] for p, _ in examples
+        ])
+        points_tensor[:, :, :3] = torch.bmm(
+            points_tensor[:, :, :3], rotation_per_row.transpose(1, 2)
+        )
+        points_tensor[:, :, 3:] = torch.bmm(
+            points_tensor[:, :, 3:], rotation_per_row.transpose(1, 2)
+        )
+        direction_tensor = torch.bmm(
+            direction_tensor, rotation_per_row.transpose(1, 2)
+        )
+    return (
+        points_tensor, direction_tensor, mask_tensor,
+        violation_tensor, protected_tensor, area_tensor,
+    )
+
+
+def forward_grouped(
+    model: PointDirectionInteractionScorer,
+    points: torch.Tensor,
+    directions: torch.Tensor,
+    masks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate all queries of one part with a shared geometry encoding."""
+    if points.shape[0] != 1:
+        raise ValueError("grouped forward expects one part")
+    outputs = model.forward_query_batch(points, directions, masks)
+    if len(outputs) == 2:
+        area, logit = outputs
+        return area, logit, torch.zeros_like(logit)
+    area, logit, violation_area = outputs
+    return area, logit, violation_area
+
+
+def evaluate_ranking(
+    parts: list[dict[str, Any]],
+    examples: list[tuple[int, int]],
+    predictions: dict[str, np.ndarray],
+    area_tolerance_ratio: float = 0.01,
+) -> dict[str, Any]:
+    """Lexicographic ranking: violation area first, then support area."""
+    top1_feasible, top5_feasible, top10_feasible = [], [], []
+    top5_near, top10_near = [], []
+    violation_regret, area_regret = [], []
+    per_query = []
+    for row, (part_index, query_index) in enumerate(examples):
+        part = parts[part_index]
+        protected = part["protected_areas"][query_index].astype(np.float64)
+        areas = part["areas"].astype(np.float64)
+        predicted_violation = predictions["violation_area"][row]
+        predicted_area = predictions["area"][row]
+        tolerance = max(1.0, float(protected.max()) * area_tolerance_ratio)
+        order = np.lexsort((
+            predicted_area,
+            predicted_violation <= tolerance,
+            predicted_violation,
+        ))
+        # lexsort sorts by last key first; rebuild explicitly instead.
+        satisfies = predicted_violation <= tolerance
+        order = np.concatenate([
+            np.flatnonzero(satisfies)[
+                np.argsort(predicted_area[satisfies], kind="stable")
+            ],
+            np.flatnonzero(~satisfies)[
+                np.lexsort((predicted_area[~satisfies], predicted_violation[~satisfies]))
+            ],
+        ])
+        actual_feasible = part["feasible"][query_index]
+        oracle = areas[actual_feasible].min() if actual_feasible.any() else None
+        if oracle is None:
+            continue
+        near = actual_feasible & (areas <= oracle * 1.10 + 1e-9)
+        top1_feasible.append(bool(actual_feasible[order[0]]))
+        top5_feasible.append(bool(actual_feasible[order[:5]].any()))
+        top10_feasible.append(bool(actual_feasible[order[:10]].any()))
+        top5_near.append(bool(near[order[:5]].any()))
+        top10_near.append(bool(near[order[:10]].any()))
+        first = next(
+            (i for i in order if actual_feasible[i]), None
+        )
+        # Absolute violation of the model's top choice; zero means the
+        # recommended direction fully satisfies the query.
+        violation_regret.append(float(protected[order[0]]))
+        area_regret.append(
+            float(areas[first] / oracle) if first is not None else float("nan")
+        )
+        per_query.append({
+            "job_id": part["job_id"],
+            "query_id": part["query_ids"][query_index],
+            "top1_feasible": top1_feasible[-1],
+            "top5_feasible": top5_feasible[-1],
+            "top5_near": top5_near[-1],
+            "first_verified_rank": (order.tolist().index(first) + 1) if first is not None else None,
+        })
+    count = len(top1_feasible)
+    return {
+        "query_count": count,
+        "top1_feasible_rate": float(np.mean(top1_feasible)) if count else 0.0,
+        "top5_feasible_rate": float(np.mean(top5_feasible)) if count else 0.0,
+        "top10_feasible_rate": float(np.mean(top10_feasible)) if count else 0.0,
+        "top5_near_rate": float(np.mean(top5_near)) if count else 0.0,
+        "top10_near_rate": float(np.mean(top10_near)) if count else 0.0,
+        "top1_violation_area_median": (
+            float(np.median(violation_regret)) if count else 0.0
+        ),
+        "top1_violation_area_p90": (
+            float(np.percentile(violation_regret, 90)) if count else 0.0
+        ),
+        "area_regret_median": float(np.nanmedian(area_regret)) if count else 0.0,
+        "area_regret_p90": float(np.nanpercentile(area_regret, 90)) if count else 0.0,
+        "per_query": per_query,
+    }
+
+
+def predict_all(
+    model: PointDirectionInteractionScorer,
+    parts: list[dict[str, Any]],
+    examples: list[tuple[int, int]],
+    point_count: int,
+    device: torch.device,
+) -> dict[str, np.ndarray]:
+    """Predict (area, violation_logit, violation_area) for every example."""
+    model.eval()
+    by_part: dict[int, list[int]] = {}
+    for row, (part_index, _) in enumerate(examples):
+        by_part.setdefault(part_index, []).append(row)
+    area_scores = np.empty((len(examples), len(parts[0]["directions"])))
+    violation_logits = np.empty_like(area_scores)
+    violation_areas = np.empty_like(area_scores)
+    with torch.no_grad():
+        for part_index, rows in by_part.items():
+            part = parts[part_index]
+            selected = np.linspace(
+                0, len(part["points"]) - 1, point_count, dtype=np.int64
+            )
+            points = np.zeros((1, point_count, 6), dtype=np.float32)
+            points[0, :, :3] = part["points"][selected]
+            points[0, :, 3:] = part["normals"][selected]
+            masks = np.zeros((len(rows), point_count, 1), dtype=np.float32)
+            for local, row in enumerate(rows):
+                query_index = examples[row][1]
+                start = int(part["query_point_offsets"][query_index])
+                stop = int(part["query_point_offsets"][query_index + 1])
+                query_points = part["query_point_indices"][start:stop]
+                masks[local, np.isin(selected, query_points), 0] = 1.0
+            area, logit, violation_area = forward_grouped(
+                model,
+                torch.from_numpy(points).to(device),
+                torch.from_numpy(part["directions"][None]).to(device),
+                torch.from_numpy(masks).to(device),
+            )
+            for local, row in enumerate(rows):
+                area_scores[row] = area[local].cpu().numpy()
+                violation_logits[row] = logit[local].cpu().numpy()
+                violation_areas[row] = violation_area[local].cpu().numpy()
+    return {
+        "area": area_scores,
+        "violation_logit": violation_logits,
+        "violation_area": violation_areas,
+    }
+
+
+def train_model(
+    train_parts: list[dict[str, Any]],
+    validation_parts: list[dict[str, Any]],
+    arguments: argparse.Namespace,
+    device: torch.device,
+) -> tuple[PointDirectionInteractionScorer, dict[str, Any]]:
+    """Train the area and violation heads."""
+    model = PointDirectionInteractionScorer(
+        point_channels=6,
+        point_embedding_dim=arguments.point_dim,
+        interaction_hidden_dim=64,
+        direction_hidden_dim=128,
+        candidate_chunk_size=16,
+        dropout=0.1,
+        enable_query_head=True,
+        query_hidden_dim=arguments.query_hidden_dim,
+        query_point_pool=arguments.query_point_pool,
+        query_support_angle_deg=45.0,
+        enable_violation_area_head=True,
+        violation_area_hidden_dim=arguments.query_hidden_dim,
+    ).to(device)
+    if arguments.init_model:
+        state = torch.load(arguments.init_model, map_location=device)
+        state = state.get("model_state_dict", state)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        print(f"loaded init: missing={len(missing)} unexpected={len(unexpected)}")
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=arguments.learning_rate,
+        weight_decay=arguments.weight_decay,
+    )
+    generator = torch.Generator(device=device)
+    generator.manual_seed(arguments.seed)
+    train_examples = [
+        (part_index, query_index)
+        for part_index, part in enumerate(train_parts)
+        for query_index in range(len(part["query_ids"]))
+    ]
+    validation_examples = [
+        (part_index, query_index)
+        for part_index, part in enumerate(validation_parts)
+        for query_index in range(len(part["query_ids"]))
+    ] if validation_parts else []
+    history = []
+    best_score = -float("inf")
+    best_state = None
+    patience_left = arguments.patience
+    for epoch in range(arguments.epochs):
+        model.train()
+        order = list(range(len(train_examples)))
+        random.Random(arguments.seed + epoch).shuffle(order)
+        losses, area_losses, bce_losses, reg_losses = [], [], [], []
+        for start in range(0, len(order), arguments.batch_examples):
+            batch_rows = order[start:start + arguments.batch_examples]
+            examples = [train_examples[row] for row in batch_rows]
+            tensors = build_example_tensors(
+                train_parts, examples, arguments.point_count, device,
+                augment=True, generator=generator,
+            )
+            points, directions, masks, violation, protected, areas = tensors
+            optimizer.zero_grad(set_to_none=True)
+            total = 0.0
+            for part_index in sorted(set(p for p, _ in examples)):
+                rows = [i for i, (p, _) in enumerate(examples) if p == part_index]
+                part_points = points[rows[0]:rows[0] + 1]
+                part_directions = directions[rows[0]:rows[0] + 1]
+                part_masks = masks[rows]
+                area_pred, logit_pred, violation_area_pred = forward_grouped(
+                    model, part_points, part_directions, part_masks
+                )
+                area_loss = F.mse_loss(
+                    area_pred,
+                    torch.log1p(areas[rows[0]].expand(len(rows), -1)),
+                )
+                bce_loss = F.binary_cross_entropy_with_logits(
+                    logit_pred, violation[rows]
+                )
+                positive = protected[rows] > 0
+                if positive.any():
+                    reg_loss = F.smooth_l1_loss(
+                        torch.log1p(violation_area_pred[positive]),
+                        torch.log1p(protected[rows][positive]),
+                    )
+                else:
+                    reg_loss = torch.zeros((), device=device)
+                loss = (
+                    arguments.area_loss_weight * area_loss
+                    + arguments.bce_loss_weight * bce_loss
+                    + arguments.reg_loss_weight * reg_loss
+                )
+                loss.backward()
+                total += float(loss.detach())
+                area_losses.append(float(area_loss.detach()))
+                bce_losses.append(float(bce_loss.detach()))
+                reg_losses.append(float(reg_loss.detach()))
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            losses.append(total)
+        metrics = {}
+        if validation_examples:
+            predictions = predict_all(
+                model, validation_parts, validation_examples,
+                arguments.point_count, device,
+            )
+            metrics = evaluate_ranking(
+                validation_parts, validation_examples, predictions,
+                arguments.area_tolerance_ratio,
+            )
+            metrics.pop("per_query", None)
+            score = (
+                metrics["top5_feasible_rate"] + 0.5 * metrics["top5_near_rate"]
+            )
+            history.append({
+                "epoch": epoch,
+                "train_loss": float(np.mean(losses)),
+                "area_loss": float(np.mean(area_losses)),
+                "bce_loss": float(np.mean(bce_losses)),
+                "reg_loss": float(np.mean(reg_losses)),
+                **{f"val_{k}": v for k, v in metrics.items()},
+            })
+            print(json.dumps(history[-1], ensure_ascii=False), flush=True)
+            if score > best_score:
+                best_score = score
+                best_state = {
+                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                }
+                patience_left = arguments.patience
+            else:
+                patience_left -= 1
+                if patience_left <= 0:
+                    break
+        else:
+            history.append({
+                "epoch": epoch,
+                "train_loss": float(np.mean(losses)),
+                "area_loss": float(np.mean(area_losses)),
+                "bce_loss": float(np.mean(bce_losses)),
+                "reg_loss": float(np.mean(reg_losses)),
+            })
+            print(json.dumps(history[-1]), flush=True)
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    return model, {"history": history, "best_score": best_score}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--train-dir", type=Path, required=True)
+    parser.add_argument("--validation-dir", type=Path)
+    parser.add_argument("--test-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--init-model", type=Path)
+    parser.add_argument("--name", default="layered_query_scorer")
+    parser.add_argument("--point-count", type=int, default=4096)
+    parser.add_argument("--point-dim", type=int, default=128)
+    parser.add_argument("--query-hidden-dim", type=int, default=64)
+    parser.add_argument("--query-point-pool", action="store_true")
+    parser.add_argument("--batch-examples", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--patience", type=int, default=6)
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--area-loss-weight", type=float, default=0.05)
+    parser.add_argument("--bce-loss-weight", type=float, default=0.25)
+    parser.add_argument("--reg-loss-weight", type=float, default=1.0)
+    parser.add_argument("--area-tolerance-ratio", type=float, default=0.01)
+    parser.add_argument("--seed", type=int, default=20261214)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--report-dir", type=Path)
+    args = parser.parse_args()
+
+    seed_everything(args.seed)
+    device = (
+        torch.device(args.device)
+        if args.device != "auto"
+        else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+    )
+    train_paths = discover_label_paths(args.train_dir)
+    validation_paths = (
+        discover_label_paths(args.validation_dir)
+        if args.validation_dir
+        else []
+    )
+    test_paths = discover_label_paths(args.test_dir) if args.test_dir else []
+    train_parts = load_dataset(train_paths)
+    validation_parts = load_dataset(validation_paths) if validation_paths else []
+    test_parts = load_dataset(test_paths) if test_paths else []
+    print(
+        f"train={len(train_parts)} validation={len(validation_parts)} "
+        f"test={len(test_parts)} device={device}",
+        flush=True,
+    )
+    model, training_report = train_model(
+        train_parts, validation_parts, args, device
+    )
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {"model_state_dict": model.state_dict(), "arguments": vars(args)},
+        args.output_dir / "best_model.pt",
+    )
+    report = {
+        "name": args.name,
+        "arguments": {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in vars(args).items()
+        },
+        "training": training_report,
+        "device": str(device),
+    }
+    if test_parts:
+        test_examples = [
+            (part_index, query_index)
+            for part_index, part in enumerate(test_parts)
+            for query_index in range(len(part["query_ids"]))
+        ]
+        predictions = predict_all(
+            model, test_parts, test_examples, args.point_count, device
+        )
+        test_metrics = evaluate_ranking(
+            test_parts, test_examples, predictions, args.area_tolerance_ratio
+        )
+        report["test"] = test_metrics
+        print(json.dumps({
+            key: value for key, value in test_metrics.items()
+            if key != "per_query"
+        }, ensure_ascii=False, indent=2), flush=True)
+    (args.output_dir / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(f"saved {args.output_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

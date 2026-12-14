@@ -27,6 +27,8 @@ class PointDirectionInteractionScorer(nn.Module):
         query_support_angle_feature: bool = False,
         enable_query_area_head: bool = False,
         query_area_hidden_dim: int = 64,
+        enable_violation_area_head: bool = False,
+        violation_area_hidden_dim: int = 64,
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -37,6 +39,7 @@ class PointDirectionInteractionScorer(nn.Module):
             or history_hidden_dim < 1
             or query_hidden_dim < 1
             or query_area_hidden_dim < 1
+            or violation_area_hidden_dim < 1
             or conditioning_stages < 1
         ):
             raise ValueError("Direction, chunk and head dimensions must be positive")
@@ -157,6 +160,11 @@ class PointDirectionInteractionScorer(nn.Module):
         self.query_area_head = (
             self._make_query_head(query_area_hidden_dim)
             if enable_query_area_head
+            else None
+        )
+        self.violation_area_head = (
+            self._make_query_head(violation_area_hidden_dim)
+            if enable_violation_area_head
             else None
         )
 
@@ -591,11 +599,23 @@ class PointDirectionInteractionScorer(nn.Module):
             if self.query_head is not None
             else torch.zeros_like(query_input[..., 0])
         )
-        query_area_scores = self.query_area_head(query_input).squeeze(-1)
+        query_area_scores = (
+            self.query_area_head(query_input).squeeze(-1)
+            if self.query_area_head is not None
+            else torch.zeros_like(violation_logits)
+        )
+        violation_area = (
+            nn.functional.softplus(
+                self.violation_area_head(query_input).squeeze(-1)
+            )
+            if self.violation_area_head is not None
+            else torch.zeros_like(violation_logits)
+        )
         return (
             global_area_scores.expand(query_count, -1),
             violation_logits,
             query_area_scores,
+            violation_area,
         )
 
     def forward_query_batch(
@@ -603,7 +623,7 @@ class PointDirectionInteractionScorer(nn.Module):
         points: torch.Tensor,
         candidate_features: torch.Tensor,
         query_masks: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         """Score several queries for one part while sharing point-direction encoding."""
         if self.query_head is None:
             raise RuntimeError("Query head was not enabled")
@@ -632,7 +652,15 @@ class PointDirectionInteractionScorer(nn.Module):
             query_features = torch.cat((query_features, pooled), dim=-1)
         query_representations = representations.expand(query_count, -1, -1)
         area_scores = self.score_head(representations).squeeze(-1)
-        violation_logits = self.query_head(
-            torch.cat((query_representations, query_features), dim=-1)
-        ).squeeze(-1)
-        return area_scores.expand(query_count, -1), violation_logits
+        query_input = torch.cat((query_representations, query_features), dim=-1)
+        violation_logits = self.query_head(query_input).squeeze(-1)
+        if self.violation_area_head is None:
+            return area_scores.expand(query_count, -1), violation_logits
+        violation_area = nn.functional.softplus(
+            self.violation_area_head(query_input).squeeze(-1)
+        )
+        return (
+            area_scores.expand(query_count, -1),
+            violation_logits,
+            violation_area,
+        )
