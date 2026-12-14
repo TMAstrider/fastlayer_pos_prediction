@@ -42,6 +42,7 @@
 /native/*.exp
 /native/*.lib
 /native/build_forward.bat
+/native/third_party/nlohmann/json.hpp
 
 # Local Python and model artifacts.
 __pycache__/
