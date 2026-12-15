@@ -640,6 +640,7 @@ def train_model(
             rows_by_part.setdefault(part_index, []).append(row)
         part_order = list(rows_by_part)
         random.Random(arguments.seed + epoch).shuffle(part_order)
+        accumulated = 0
         for part_index in part_order:
             batch_rows = rows_by_part[part_index]
             if len(batch_rows) > arguments.max_queries_per_step:
@@ -659,7 +660,6 @@ def train_model(
                     generator=generator,
                 )
             points, directions, masks, violation, protected, areas, ratio = tensors
-            optimizer.zero_grad(set_to_none=True)
             area_pred, logit_pred, violation_area_pred = forward_grouped(
                 model, points[:1], directions[:1], masks
             )
@@ -721,16 +721,35 @@ def train_model(
                     arguments.bce_loss_weight * bce_loss
                     + arguments.reg_loss_weight * reg_loss
                 )
-            loss.backward()
+            # Gradient accumulation: each step still sees one part (so query
+            # groups stay intact and memory stays flat), but the optimizer only
+            # updates every --accumulate-parts parts. That gives an effective
+            # batch of N parts instead of 1 and smooths the epoch-to-epoch
+            # swings caused by variable query counts per part.
+            if arguments.accumulate_parts > 1:
+                (loss / arguments.accumulate_parts).backward()
+            else:
+                loss.backward()
             total = float(loss.detach())
             area_losses.append(float(area_loss.detach()))
             pair_losses.append(float(pair_loss.detach()))
             score_stds.append(float(area_pred[0].std().detach()))
             bce_losses.append(float(bce_loss.detach()))
             reg_losses.append(float(reg_loss.detach()))
+            accumulated += 1
+            if accumulated >= arguments.accumulate_parts:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                accumulated = 0
+            losses.append(total)
+        # Flush a trailing partial accumulation window so the last few parts
+        # of an epoch are not silently dropped.
+        if accumulated:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
-            losses.append(total)
+            optimizer.zero_grad(set_to_none=True)
+            accumulated = 0
         metrics = {}
         tracked_metrics = {}
         if arguments.track_test_each_epoch and track_examples:
@@ -846,6 +865,15 @@ def main() -> None:
     parser.add_argument(
         "--max-queries-per-step", type=int, default=8,
         help="cap on queries sharing one geometry encoding per step",
+    )
+    parser.add_argument(
+        "--accumulate-parts", type=int, default=1,
+        help=(
+            "Number of parts whose gradients are summed before one optimizer "
+            "step. One step still processes one part (query groups stay "
+            "intact, memory stays flat); this only raises the effective batch "
+            "size to smooth gradient noise."
+        ),
     )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--patience", type=int, default=6)
