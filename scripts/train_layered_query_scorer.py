@@ -156,6 +156,7 @@ class ExampleCache:
         self._cpu_masks: torch.Tensor | None = None
         self._cpu_violation: torch.Tensor | None = None
         self._cpu_protected: torch.Tensor | None = None
+        self._cpu_ratio: torch.Tensor | None = None
         self._cpu_areas: torch.Tensor | None = None
         for part_index, query_index in examples:
             if part_index not in self.selected:
@@ -188,6 +189,7 @@ class ExampleCache:
         masks = self._cpu_masks[rows].to(device, non_blocking=True)
         violation = self._cpu_violation[rows].to(device, non_blocking=True)
         protected = self._cpu_protected[rows].to(device, non_blocking=True)
+        ratio = self._cpu_ratio[rows].to(device, non_blocking=True)
         areas = self._cpu_areas[rows].to(device, non_blocking=True)
         if augment:
             if generator is None:
@@ -209,7 +211,7 @@ class ExampleCache:
             directions = torch.bmm(
                 directions, rotation_per_row.transpose(1, 2)
             )
-        return points, directions, masks, violation, protected, areas
+        return points, directions, masks, violation, protected, areas, ratio
 
     def _materialize(self) -> None:
         """Build one CPU tensor for the whole epoch."""
@@ -221,6 +223,7 @@ class ExampleCache:
         masks = np.zeros((count, point_count, 1), dtype=np.float32)
         violation = np.empty((count, direction_count), dtype=np.float32)
         protected = np.empty((count, direction_count), dtype=np.float32)
+        ratio = np.empty((count, direction_count), dtype=np.float32)
         areas = np.empty((count, direction_count), dtype=np.float32)
         for row, (part_index, query_index) in enumerate(self.examples):
             part = self.parts[part_index]
@@ -239,11 +242,19 @@ class ExampleCache:
             violation[row] = (
                 part["protected_areas"][query_index] > 0
             ).astype(np.float32)
+            # Violation as a fraction of that direction's total support area.
+            # The absolute areas span five orders of magnitude, which drowns
+            # the small-query signal; the ratio is bounded in [0, 1] and keeps
+            # a small hole's violation comparable to a large face's.
+            ratio[row] = part["protected_areas"][query_index] / np.maximum(
+                part["areas"], 1e-6
+            )
         self._cpu_points = torch.from_numpy(points)
         self._cpu_directions = torch.from_numpy(directions)
         self._cpu_masks = torch.from_numpy(masks)
         self._cpu_violation = torch.from_numpy(violation)
         self._cpu_protected = torch.from_numpy(protected)
+        self._cpu_ratio = torch.from_numpy(ratio)
         self._cpu_areas = torch.from_numpy(areas)
 
 
@@ -254,8 +265,8 @@ def build_example_tensors(
     device: torch.device,
     augment: bool = False,
     generator: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build (points, directions, masks, violation, protected, area) tensors."""
+) -> tuple[torch.Tensor, ...]:
+    """Build (points, directions, masks, violation, protected, area, ratio)."""
     points = np.zeros((len(examples), point_count, 6), dtype=np.float32)
     directions = np.empty(
         (len(examples), len(parts[0]["directions"]), 3), dtype=np.float32
@@ -265,6 +276,7 @@ def build_example_tensors(
         (len(examples), len(parts[0]["directions"])), dtype=np.float32
     )
     protected_targets = np.empty_like(violation_targets)
+    ratio_targets = np.empty_like(violation_targets)
     areas = np.empty_like(violation_targets)
     selected_by_part: dict[int, np.ndarray] = {}
     for row, (part_index, query_index) in enumerate(examples):
@@ -292,6 +304,9 @@ def build_example_tensors(
         spread = max(float(log_area.std()), 1e-3)
         areas[row] = (log_area - log_area.mean()) / spread
         protected_targets[row] = part["protected_areas"][query_index]
+        ratio_targets[row] = part["protected_areas"][query_index] / np.maximum(
+            part["areas"], 1e-6
+        )
         violation_targets[row] = (
             part["protected_areas"][query_index] > 0
         ).astype(np.float32)
@@ -301,6 +316,7 @@ def build_example_tensors(
     mask_tensor = torch.from_numpy(query_masks).to(device)
     violation_tensor = torch.from_numpy(violation_targets).to(device)
     protected_tensor = torch.from_numpy(protected_targets).to(device)
+    ratio_tensor = torch.from_numpy(ratio_targets).to(device)
     area_tensor = torch.from_numpy(areas).to(device)
     if augment:
         if generator is None:
@@ -322,7 +338,7 @@ def build_example_tensors(
         )
     return (
         points_tensor, direction_tensor, mask_tensor,
-        violation_tensor, protected_tensor, area_tensor,
+        violation_tensor, protected_tensor, area_tensor, ratio_tensor,
     )
 
 
@@ -452,7 +468,12 @@ def predict_all(
     point_count: int,
     device: torch.device,
 ) -> dict[str, np.ndarray]:
-    """Predict (area, violation_logit, violation_area) for every example."""
+    """Predict area scores, violation logits and violation AREAS (mm^2).
+
+    The violation head is trained on ``violation / total_area``, so its raw
+    output is a ratio in [0, 1]. Converting back to mm^2 here keeps the
+    ranking and reporting code working in physical units.
+    """
     model.eval()
     by_part: dict[int, list[int]] = {}
     for row, (part_index, _) in enumerate(examples):
@@ -485,7 +506,10 @@ def predict_all(
             for local, row in enumerate(rows):
                 area_scores[row] = area[local].cpu().numpy()
                 violation_logits[row] = logit[local].cpu().numpy()
-                violation_areas[row] = violation_area[local].cpu().numpy()
+                part_areas = part["areas"].astype(np.float64)
+                violation_areas[row] = (
+                    violation_area[local].cpu().numpy() * part_areas
+                )
     return {
         "area": area_scores,
         "violation_logit": violation_logits,
@@ -498,6 +522,7 @@ def train_model(
     validation_parts: list[dict[str, Any]],
     arguments: argparse.Namespace,
     device: torch.device,
+    test_parts: list[dict[str, Any]] | None = None,
 ) -> tuple[PointDirectionInteractionScorer, dict[str, Any]]:
     """Train the area and violation heads.
 
@@ -580,6 +605,11 @@ def train_model(
         for part_index, part in enumerate(validation_parts)
         for query_index in range(len(part["query_ids"]))
     ] if validation_parts else []
+    track_examples = [
+        (part_index, query_index)
+        for part_index, part in enumerate(test_parts or [])
+        for query_index in range(len(part["query_ids"]))
+    ]
     cache = (
         ExampleCache(train_parts, train_examples, arguments.point_count)
         if arguments.cache_examples
@@ -628,7 +658,7 @@ def train_model(
                     augment=True,
                     generator=generator,
                 )
-            points, directions, masks, violation, protected, areas = tensors
+            points, directions, masks, violation, protected, areas, ratio = tensors
             optimizer.zero_grad(set_to_none=True)
             area_pred, logit_pred, violation_area_pred = forward_grouped(
                 model, points[:1], directions[:1], masks
@@ -656,14 +686,25 @@ def train_model(
                 pair_loss = (pair_loss * (1.0 + margin)).mean()
             else:
                 pair_loss = torch.zeros((), device=device)
+            # Violation is predicted as a FRACTION of that direction's total
+            # support area. Absolute areas span 0.25 to 125077 mm^2, which
+            # drowns small-query signal; the ratio is bounded in [0, 1] and
+            # keeps a small hole comparable to a large face. The head already
+            # emits softplus >= 0, so reinterpret that output as the ratio.
+            ratio_pred = torch.clamp(violation_area_pred, 0.0, 1.0)
+            # Two views of one output: is it zero, and how large. Splitting the
+            # loss stops the magnitude term from washing out the zero boundary,
+            # without adding a separate classification head.
             bce_loss = F.binary_cross_entropy_with_logits(
-                logit_pred, violation
+                logit_pred, (ratio > 0).float()
             )
-            positive = protected > 0
+            positive = ratio > 0
             if positive.any():
+                # log1p keeps resolution near zero, where the narrow small-query
+                # decision boundary lives; eps sets the 1e-4 resolution floor.
                 reg_loss = F.smooth_l1_loss(
-                    torch.log1p(violation_area_pred[positive]),
-                    protected[positive],
+                    torch.log1p(ratio_pred[positive] / arguments.ratio_epsilon),
+                    torch.log1p(ratio[positive] / arguments.ratio_epsilon),
                 )
             else:
                 reg_loss = torch.zeros((), device=device)
@@ -691,6 +732,20 @@ def train_model(
             optimizer.step()
             losses.append(total)
         metrics = {}
+        tracked_metrics = {}
+        if arguments.track_test_each_epoch and track_examples:
+            # Diagnostic only: these numbers never influence which weights
+            # are kept. They exist to see whether the final epoch is still
+            # improving or has already started to degrade.
+            tracked_predictions = predict_all(
+                model, test_parts, track_examples,
+                arguments.point_count, device,
+            )
+            tracked_metrics = evaluate_ranking(
+                test_parts, track_examples, tracked_predictions,
+                arguments.area_tolerance_ratio,
+            )
+            tracked_metrics.pop("per_query", None)
         if validation_examples:
             predictions = predict_all(
                 model, validation_parts, validation_examples,
@@ -710,6 +765,7 @@ def train_model(
                 "bce_loss": float(np.mean(bce_losses)),
                 "reg_loss": float(np.mean(reg_losses)),
                 **{f"val_{k}": v for k, v in metrics.items()},
+                **{f"test_{k}": v for k, v in tracked_metrics.items()},
             })
             print(json.dumps(history[-1], ensure_ascii=False), flush=True)
             if not arguments.select_last:
@@ -750,6 +806,7 @@ def train_model(
                 "score_std": float(np.mean(score_stds)),
                 "bce_loss": float(np.mean(bce_losses)),
                 "reg_loss": float(np.mean(reg_losses)),
+                **{f"test_{k}": v for k, v in tracked_metrics.items()},
             })
             print(json.dumps(history[-1]), flush=True)
     if arguments.select_last:
@@ -797,6 +854,14 @@ def main() -> None:
     parser.add_argument("--area-loss-weight", type=float, default=0.0)
     parser.add_argument("--bce-loss-weight", type=float, default=0.25)
     parser.add_argument("--reg-loss-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--ratio-epsilon", type=float, default=1e-4,
+        help=(
+            "Resolution floor for log1p on the violation ratio. 1e-4 means "
+            "the loss can still distinguish a violation that is one part in "
+            "ten thousand of the total support area."
+        ),
+    )
     parser.add_argument("--pair-loss-weight", type=float, default=4.0)
     parser.add_argument("--pairs-per-step", type=int, default=4096)
     parser.add_argument("--pair-scale", type=float, default=8.0)
@@ -806,6 +871,13 @@ def main() -> None:
         help=(
             "Keep the final epoch's weights instead of selecting a checkpoint "
             "on the validation set. Runs all --epochs and ignores --patience."
+        ),
+    )
+    parser.add_argument(
+        "--track-test-each-epoch", action="store_true",
+        help=(
+            "Record test metrics every epoch for training-dynamic analysis. "
+            "Never used for checkpoint selection."
         ),
     )
     parser.add_argument(
@@ -841,7 +913,7 @@ def main() -> None:
         flush=True,
     )
     model, training_report = train_model(
-        train_parts, validation_parts, args, device
+        train_parts, validation_parts, args, device, test_parts
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     torch.save(
