@@ -935,6 +935,116 @@ def development_selection_score(metrics: dict[str, Any]) -> float:
     )
 
 
+def evaluate_and_maybe_stop(
+    model: nn.Module,
+    development_parts: list[dict[str, Any]],
+    args: argparse.Namespace,
+    prior_mean: np.ndarray,
+    prior_std: np.ndarray,
+    global_mean: np.ndarray,
+    global_std: np.ndarray,
+    device: torch.device,
+    rank: int,
+    distributed: bool,
+    run_dir: Path,
+    tensorboard_writer,
+    history: list[dict[str, float]],
+    best_state,
+    best_score: float,
+    best_epoch: int,
+    stale: int,
+    global_step: int,
+    started: float,
+) -> tuple:
+    """Run the dev evaluation at the current step and sync the stop decision.
+
+    Rank 0 evaluates, updates best_model.pt, logs to TensorBoard and decides
+    on early stopping; every other rank only waits for the broadcast stop
+    flag. Returns the (possibly updated) best checkpoint state, score, epoch,
+    staleness counter and the stop decision.
+    """
+    model.eval()
+    should_stop = False
+    if distributed and rank != 0:
+        stop_flag = torch.zeros(1, device=device, dtype=torch.int64)
+        dist.broadcast(stop_flag, src=0)
+        return best_state, best_score, best_epoch, stale, bool(stop_flag.item())
+
+    development_predictions = predict_parts(
+        model,
+        development_parts,
+        args.point_count,
+        prior_mean,
+        prior_std,
+        global_mean,
+        global_std,
+        device,
+        anchor_weight=args.anchor_weight,
+        residual_scale=args.residual_scale,
+    )
+    development_rows = enriched_rows(development_predictions, development_parts)
+    development_metrics = summarise_rows(development_rows)
+    current_score = development_selection_score(development_metrics)
+    row = {
+        "step": global_step,
+        "validation_spearman": development_metrics["spearman_median"],
+        "validation_ndcg_at_5": development_metrics["ndcg_at_5_median"],
+        "validation_top1_regret": development_metrics["top1_regret_median"],
+        "validation_top5_regret": development_metrics["top5_regret_median"],
+        "validation_top10_regret": development_metrics["top10_regret_median"],
+        "validation_top1_area_ratio": development_metrics["top1_area_ratio_median"],
+        "validation_top5_area_ratio": development_metrics["top5_area_ratio_median"],
+        "validation_top10_area_ratio": development_metrics["top10_area_ratio_median"],
+        "validation_top1_within_5pct": development_metrics["top1_within_5pct_rate"],
+        "validation_top5_within_5pct": development_metrics["top5_within_5pct_rate"],
+        "validation_top5_within_10pct": development_metrics["top5_within_10pct_rate"],
+        "validation_top10_within_5pct": development_metrics["top10_within_5pct_rate"],
+        "validation_top10_within_10pct": development_metrics["top10_within_10pct_rate"],
+        "validation_selection_score": current_score,
+        "elapsed_seconds": time.monotonic() - started,
+    }
+    history.append(row)
+    if tensorboard_writer is not None:
+        for key, value in row.items():
+            if key.startswith("validation_"):
+                tensorboard_writer.add_scalar(f"test/{key}", value, global_step)
+
+    if current_score > best_score:
+        best_score = current_score
+        best_epoch = global_step
+        best_state = {
+            key: value.detach().cpu().clone()
+            for key, value in model.state_dict().items()
+        }
+        torch.save(
+            {"epoch": global_step, "model_state_dict": best_state},
+            run_dir / "best_model.pt",
+        )
+        stale = 0
+    else:
+        stale += 1
+
+    print(
+        f"step {global_step} "
+        f"spearman={row['validation_spearman']:.4f} "
+        f"ndcg5={row['validation_ndcg_at_5']:.4f} "
+        f"top1_5pct={row['validation_top1_within_5pct']:.3f} "
+        f"top5_5pct={row['validation_top5_within_5pct']:.3f} "
+        f"best={best_epoch}",
+        flush=True,
+    )
+    if distributed:
+        stop_flag = torch.tensor(
+            [1 if stale >= args.patience else 0], device=device, dtype=torch.int64
+        )
+        dist.broadcast(stop_flag, src=0)
+        should_stop = bool(stop_flag.item())
+    else:
+        should_stop = stale >= args.patience
+    model.train()
+    return best_state, best_score, best_epoch, stale, should_stop
+
+
 @torch.no_grad()
 def predict_parts(
     model: nn.Module,
@@ -1225,6 +1335,17 @@ def main() -> None:
     )
     parser.add_argument("--patience", type=int, default=30)
     parser.add_argument(
+        "--eval-every", type=int, default=1,
+        help="Run the dev evaluation every N epochs (the final epoch is "
+             "always evaluated). Checkpoints are still saved every epoch.",
+    )
+    parser.add_argument(
+        "--eval-every-steps", type=int, default=0,
+        help="Evaluate every N optimizer steps instead of every N epochs. "
+             "0 disables step-based evaluation. Checkpoints are saved at "
+             "every evaluation point.",
+    )
+    parser.add_argument(
         "--accumulate-steps", type=int, default=1,
         help=(
             "Number of optimizer steps whose gradients are summed before "
@@ -1234,6 +1355,20 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=20261120)
     parser.add_argument("--device", default="auto")
+    parser.add_argument(
+        "--no-dev",
+        action="store_true",
+        help=(
+            "Two-way split: fit on every training record and evaluate on the "
+            "held-out test split instead of carving a dev project out of the "
+            "training data."
+        ),
+    )
+    parser.add_argument(
+        "--save-every-epoch",
+        action="store_true",
+        help="Keep a numbered checkpoint for every epoch (epoch_001.pt, ...).",
+    )
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_shapes < 1 or args.point_count < 16:
         parser.error("epochs, batch-shapes, and point-count must be positive")
@@ -1302,25 +1437,39 @@ def main() -> None:
     split = json.loads(split_path.read_text(encoding="utf-8"))
     source_train_records = split["train_records"]
     test_records = split["validation_records"]
-    development_project = choose_development_project(source_train_records)
-    fit_records = [
-        record
-        for record in source_train_records
-        if record["source_project"] != development_project
-    ]
-    development_records = [
-        record
-        for record in source_train_records
-        if record["source_project"] == development_project
-    ]
+    if args.no_dev:
+        # Two-way split: every training record is used for fitting and the
+        # held-out test split doubles as the evaluation set. Test metrics are
+        # then model-selection metrics, which is the intended usage here.
+        development_project = None
+        fit_records = list(source_train_records)
+        development_records = list(test_records)
+    else:
+        development_project = choose_development_project(source_train_records)
+        fit_records = [
+            record
+            for record in source_train_records
+            if record["source_project"] != development_project
+        ]
+        development_records = [
+            record
+            for record in source_train_records
+            if record["source_project"] == development_project
+        ]
     fit_hashes = {record["mesh_hash_sha256"] for record in fit_records}
     development_hashes = {
         record["mesh_hash_sha256"] for record in development_records
     }
     test_hashes = {record["mesh_hash_sha256"] for record in test_records}
-    if fit_hashes & development_hashes or (
-        fit_hashes | development_hashes
-    ) & test_hashes:
+    # In two-way (--no-dev) mode development_records *is* the test split, so
+    # only the train/test overlap is a real error.
+    if fit_hashes & test_hashes or (
+        not args.no_dev
+        and (
+            fit_hashes & development_hashes
+            or development_hashes & test_hashes
+        )
+    ):
         raise ValueError("Geometry hash overlap detected between data splits")
 
     geometry_feature_records = None
@@ -1417,6 +1566,14 @@ def main() -> None:
         report_dir.mkdir(parents=True)
     if distributed:
         dist.barrier()
+    tensorboard_writer = None
+    if rank == 0:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+
+            tensorboard_writer = SummaryWriter(log_dir=str(run_dir / "tensorboard"))
+        except ImportError:
+            print("tensorboard not available; logging to jsonl only", flush=True)
 
     history: list[dict[str, float]] = []
     best_score = -math.inf
@@ -1424,6 +1581,8 @@ def main() -> None:
     best_state = None
     stale = 0
     started = time.monotonic()
+    global_step = 0
+    step_level_stop = False
     for epoch in range(1, args.epochs + 1):
         model.train()
         # Every rank shuffles identically then takes a strided shard, so the
@@ -1555,6 +1714,57 @@ def main() -> None:
             totals["listwise"] += float(listwise_loss.item())
             totals["topk"] += float(topk_loss.item())
             batches += 1
+            global_step += 1
+            if rank == 0 and tensorboard_writer is not None:
+                tensorboard_writer.add_scalar(
+                    "train/loss", float(loss.item()), global_step
+                )
+                tensorboard_writer.add_scalar(
+                    "train/rank_loss", float(rank_loss.item()), global_step
+                )
+                tensorboard_writer.add_scalar(
+                    "train/topk_loss", float(topk_loss.item()), global_step
+                )
+                tensorboard_writer.add_scalar(
+                    "train/lr", scheduler.get_last_lr()[0], global_step
+                )
+            # Step-based evaluation: every rank reaches this point at the
+            # same global_step, so the rank-0 evaluation plus broadcast
+            # below stays in lockstep across ranks.
+            if args.eval_every_steps and global_step % args.eval_every_steps == 0:
+                stop_now = evaluate_and_maybe_stop(
+                    model,
+                    development_parts,
+                    args,
+                    prior_mean,
+                    prior_std,
+                    global_mean,
+                    global_std,
+                    device,
+                    rank,
+                    distributed,
+                    run_dir,
+                    tensorboard_writer,
+                    history,
+                    best_state,
+                    best_score,
+                    best_epoch,
+                    stale,
+                    global_step,
+                    started,
+                )
+                (
+                    best_state,
+                    best_score,
+                    best_epoch,
+                    stale,
+                    should_stop,
+                ) = stop_now
+                if should_stop:
+                    step_level_stop = True
+                    break
+        if step_level_stop:
+            break
         # Flush a trailing partial window so the last parts of an epoch are
         # not silently dropped.
         if accumulate_count:
@@ -1564,9 +1774,59 @@ def main() -> None:
             accumulate_count = 0
         scheduler.step()
 
+        evaluate_this_epoch = (
+            not args.eval_every_steps
+            and (epoch % args.eval_every == 0 or epoch == args.epochs)
+        )
+        # Save the rolling checkpoint on every epoch so a killed or stopped
+        # run never loses more than one epoch of progress.
+        last_state = {
+            key: value.detach().cpu().clone()
+            for key, value in model.state_dict().items()
+        }
+        train_summary = {
+            "epoch": epoch,
+            "train_total_loss": totals["total"] / batches,
+            "train_mse": totals["mse"] / batches,
+            "train_rank_loss": totals["rank"] / batches,
+            "train_listwise_loss": totals["listwise"] / batches,
+            "train_topk_loss": totals["topk"] / batches,
+            "learning_rate": scheduler.get_last_lr()[0],
+            "elapsed_seconds": time.monotonic() - started,
+        }
+        if rank == 0:
+            torch.save(
+                {"epoch": epoch, "model_state_dict": last_state},
+                run_dir / "last_model.pt",
+            )
+            if args.save_every_epoch:
+                torch.save(
+                    {"epoch": epoch, "model_state_dict": last_state},
+                    run_dir / f"epoch_{epoch:03d}.pt",
+                )
+            with (run_dir / "train_log.jsonl").open("a") as handle:
+                handle.write(json.dumps(train_summary) + "\n")
+            if not evaluate_this_epoch or args.eval_every_steps:
+                print(
+                    f"epoch {epoch:03d} "
+                    f"loss={train_summary['train_total_loss']:.5f} "
+                    f"rank={train_summary['train_rank_loss']:.5f} "
+                    f"topk={train_summary['train_topk_loss']:.5f} "
+                    f"lr={train_summary['learning_rate']:.2e}",
+                    flush=True,
+                )
+
+        if distributed and not evaluate_this_epoch:
+            # Plain training epoch: every rank goes straight to the next one.
+            continue
         if distributed and rank != 0:
-            # Only rank 0 evaluates, logs and saves. Other ranks just need to
-            # stay in sync for the next epoch's barrier-free loop.
+            # Evaluation epoch: rank 0 evaluates, updates best_model.pt and
+            # broadcasts the early-stop decision. Other ranks wait for that
+            # broadcast below instead of running the evaluation themselves.
+            stop_flag = torch.zeros(1, device=device, dtype=torch.int64)
+            dist.broadcast(stop_flag, src=0)
+            if bool(stop_flag.item()):
+                break
             continue
         development_predictions = predict_parts(
             model,
@@ -1632,6 +1892,12 @@ def main() -> None:
                 key: value.detach().cpu().clone()
                 for key, value in model.state_dict().items()
             }
+            # Persist the new best immediately. Only writing it after the
+            # loop loses it when the run is stopped early or crashes.
+            torch.save(
+                {"epoch": epoch, "model_state_dict": best_state},
+                run_dir / "best_model.pt",
+            )
             stale = 0
         else:
             stale += 1
@@ -1792,7 +2058,7 @@ def main() -> None:
         },
         "training": {
             "best_epoch": best_epoch,
-            "epochs_completed": len(history),
+            "epochs_completed": epoch,
             "best_selection_score": best_score,
             "device": str(device),
             "elapsed_seconds": time.monotonic() - started,
