@@ -9,10 +9,12 @@ This script writes those without touching the layered geometry.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import sys
 from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
@@ -59,33 +61,48 @@ def process(path: Path) -> dict:
     }
 
 
+def process_with_metadata(payload: tuple[Path, str]) -> dict:
+    path, split = payload
+    record = process(path)
+    record["split"] = split
+    return record
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--source-manifest", type=Path, required=True)
+    parser.add_argument("--workers", type=int, default=32)
     args = parser.parse_args()
 
     source = json.loads(args.source_manifest.read_text(encoding="utf-8"))
     metadata_by_job = {r["job_id"]: r for r in source["records"]}
     train_records, validation_records = [], []
-    for split, target in (("fit", train_records), ("test", validation_records)):
+    jobs = []
+    for split in ("fit", "test"):
         for path in sorted((args.dataset_dir / split).glob("*.npz")):
-            record = process(path)
-            meta = metadata_by_job.get(path.stem, {})
-            record.update({
-                "mesh_path": meta.get("mesh_path", ""),
-                "mesh_hash_sha256": meta.get("mesh_hash_sha256", ""),
-                "source_project": meta.get("source_project", ""),
-                "source_part_id": meta.get("source_part_id", ""),
-                "source_part_name": meta.get("source_part_name", ""),
-                "source_record_id": meta.get("source_record_id", ""),
-                "shape_group_id": meta.get("shape_group_id", ""),
-                "triangle_count": meta.get("triangle_count", 0),
-                "pointcloud_path": meta.get("pointcloud_path", ""),
-                "split": split,
-            })
-            record["index"] = len(target)
-            target.append(record)
+            jobs.append((path, split))
+    print(f"processing {len(jobs)} label files", flush=True)
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        records = list(pool.map(process_with_metadata, jobs, chunksize=8))
+    for record in records:
+        split = record["split"]
+        target = train_records if split == "fit" else validation_records
+        meta = metadata_by_job.get(record["job_id"], {})
+        record.update({
+            "mesh_path": meta.get("mesh_path", ""),
+            "mesh_hash_sha256": meta.get("mesh_hash_sha256", ""),
+            "source_project": meta.get("source_project", ""),
+            "source_part_id": meta.get("source_part_id", ""),
+            "source_part_name": meta.get("source_part_name", ""),
+            "source_record_id": meta.get("source_record_id", ""),
+            "shape_group_id": meta.get("shape_group_id", ""),
+            "triangle_count": meta.get("triangle_count", 0),
+            "pointcloud_path": meta.get("pointcloud_path", ""),
+            "split": split,
+        })
+        record["index"] = len(target)
+        target.append(record)
     split = {
         "method": "layered_area_manifest",
         "seed": 30,
