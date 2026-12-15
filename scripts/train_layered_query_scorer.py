@@ -354,6 +354,10 @@ def evaluate_ranking(
     top5_near, top10_near = [], []
     violation_regret, area_regret = [], []
     per_query = []
+    top1_near: list[bool] = []
+    top1_near_5pct: list[bool] = []
+    top10_near_5pct: list[bool] = []
+    top5_near_5pct: list[bool] = []
     for row, (part_index, query_index) in enumerate(examples):
         part = parts[part_index]
         protected = part["protected_areas"][query_index].astype(np.float64)
@@ -378,16 +382,23 @@ def evaluate_ranking(
                 np.lexsort((-predicted_area[~satisfies], predicted_violation[~satisfies]))
             ],
         ])
-        actual_feasible = part["feasible"][query_index]
+        # Recompute feasibility with the same tolerance used for ranking; the
+        # ``feasible`` array written at label time uses a different rule.
+        actual_feasible = protected <= tolerance
         oracle = areas[actual_feasible].min() if actual_feasible.any() else None
         if oracle is None:
             continue
-        near = actual_feasible & (areas <= oracle * 1.10 + 1e-9)
+        near_10 = actual_feasible & (areas <= oracle * 1.10 + 1e-9)
+        near_05 = actual_feasible & (areas <= oracle * 1.05 + 1e-9)
         top1_feasible.append(bool(actual_feasible[order[0]]))
         top5_feasible.append(bool(actual_feasible[order[:5]].any()))
         top10_feasible.append(bool(actual_feasible[order[:10]].any()))
-        top5_near.append(bool(near[order[:5]].any()))
-        top10_near.append(bool(near[order[:10]].any()))
+        top1_near.append(bool(near_10[order[0]]))
+        top5_near.append(bool(near_10[order[:5]].any()))
+        top10_near.append(bool(near_10[order[:10]].any()))
+        top1_near_5pct.append(bool(near_05[order[0]]))
+        top5_near_5pct.append(bool(near_05[order[:5]].any()))
+        top10_near_5pct.append(bool(near_05[order[:10]].any()))
         first = next(
             (i for i in order if actual_feasible[i]), None
         )
@@ -395,7 +406,9 @@ def evaluate_ranking(
         # recommended direction fully satisfies the query.
         violation_regret.append(float(protected[order[0]]))
         area_regret.append(
-            float(areas[first] / oracle) if first is not None else float("nan")
+            float(areas[first] / oracle)
+            if first is not None and oracle > 1e-9
+            else (1.0 if first is not None else float("nan"))
         )
         per_query.append({
             "job_id": part["job_id"],
@@ -406,13 +419,20 @@ def evaluate_ranking(
             "first_verified_rank": (order.tolist().index(first) + 1) if first is not None else None,
         })
     count = len(top1_feasible)
+    def rate(values: list[bool]) -> float:
+        return float(np.mean(values)) if count else 0.0
+
     return {
         "query_count": count,
-        "top1_feasible_rate": float(np.mean(top1_feasible)) if count else 0.0,
-        "top5_feasible_rate": float(np.mean(top5_feasible)) if count else 0.0,
-        "top10_feasible_rate": float(np.mean(top10_feasible)) if count else 0.0,
-        "top5_near_rate": float(np.mean(top5_near)) if count else 0.0,
-        "top10_near_rate": float(np.mean(top10_near)) if count else 0.0,
+        "top1_feasible_rate": rate(top1_feasible),
+        "top5_feasible_rate": rate(top5_feasible),
+        "top10_feasible_rate": rate(top10_feasible),
+        "top1_near_rate": rate(top1_near),
+        "top5_near_rate": rate(top5_near),
+        "top10_near_rate": rate(top10_near),
+        "top1_near_5pct_rate": rate(top1_near_5pct),
+        "top5_near_5pct_rate": rate(top5_near_5pct),
+        "top10_near_5pct_rate": rate(top10_near_5pct),
         "top1_violation_area_median": (
             float(np.median(violation_regret)) if count else 0.0
         ),
@@ -479,7 +499,12 @@ def train_model(
     arguments: argparse.Namespace,
     device: torch.device,
 ) -> tuple[PointDirectionInteractionScorer, dict[str, Any]]:
-    """Train the area and violation heads."""
+    """Train the area and violation heads.
+
+    When ``--validation-dir`` is omitted the run keeps the weights from the
+    final epoch instead of selecting a checkpoint. That avoids picking a
+    checkpoint on a handful of dev queries.
+    """
     score_head_style = "linear"
     init_state = None
     if arguments.init_model:
@@ -676,17 +701,6 @@ def train_model(
                 arguments.area_tolerance_ratio,
             )
             metrics.pop("per_query", None)
-            score = (
-                metrics["top5_feasible_rate"] + 0.5 * metrics["top5_near_rate"]
-            )
-            if arguments.selection_metric != "default":
-                value = float(metrics[arguments.selection_metric])
-                # Regret-style metrics are minimised; all others are rates.
-                score = (
-                    -value
-                    if arguments.selection_metric.endswith("regret_median")
-                    else value
-                )
             history.append({
                 "epoch": epoch,
                 "train_loss": float(np.mean(losses)),
@@ -698,22 +712,35 @@ def train_model(
                 **{f"val_{k}": v for k, v in metrics.items()},
             })
             print(json.dumps(history[-1], ensure_ascii=False), flush=True)
-            if score > best_score:
-                best_score = score
-                best_state = {
-                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
-                }
-                patience_left = arguments.patience
-                # Save immediately so intermediate analysis can load it.
-                arguments.output_dir.mkdir(parents=True, exist_ok=True)
-                torch.save(
-                    {"model_state_dict": best_state, "epoch": epoch},
-                    arguments.output_dir / "best_model.pt",
+            if not arguments.select_last:
+                score = (
+                    metrics["top5_feasible_rate"] + 0.5 * metrics["top5_near_rate"]
                 )
-            else:
-                patience_left -= 1
-                if patience_left <= 0:
-                    break
+                if arguments.selection_metric != "default":
+                    value = float(metrics[arguments.selection_metric])
+                    # Regret-style metrics are minimised; all others are rates.
+                    score = (
+                        -value
+                        if arguments.selection_metric.endswith("regret_median")
+                        else value
+                    )
+                if score > best_score:
+                    best_score = score
+                    best_state = {
+                        k: v.detach().cpu().clone()
+                        for k, v in model.state_dict().items()
+                    }
+                    patience_left = arguments.patience
+                    # Save immediately so intermediate analysis can load it.
+                    arguments.output_dir.mkdir(parents=True, exist_ok=True)
+                    torch.save(
+                        {"model_state_dict": best_state, "epoch": epoch},
+                        arguments.output_dir / "best_model.pt",
+                    )
+                else:
+                    patience_left -= 1
+                    if patience_left <= 0:
+                        break
         else:
             history.append({
                 "epoch": epoch,
@@ -725,7 +752,9 @@ def train_model(
                 "reg_loss": float(np.mean(reg_losses)),
             })
             print(json.dumps(history[-1]), flush=True)
-    if best_state is not None:
+    if arguments.select_last:
+        best_score = float("nan")
+    elif best_state is not None:
         model.load_state_dict(best_state)
     return model, {"history": history, "best_score": best_score}
 
@@ -772,6 +801,13 @@ def main() -> None:
     parser.add_argument("--pairs-per-step", type=int, default=4096)
     parser.add_argument("--pair-scale", type=float, default=8.0)
     parser.add_argument("--area-tolerance-ratio", type=float, default=0.01)
+    parser.add_argument(
+        "--select-last", action="store_true",
+        help=(
+            "Keep the final epoch's weights instead of selecting a checkpoint "
+            "on the validation set. Runs all --epochs and ignores --patience."
+        ),
+    )
     parser.add_argument(
         "--selection-metric", default="default",
         choices=["default", "top5_feasible_rate", "top5_near_rate",
@@ -838,6 +874,27 @@ def main() -> None:
             key: value for key, value in test_metrics.items()
             if key != "per_query"
         }, ensure_ascii=False, indent=2), flush=True)
+    # Report the training split with the same code path so train and test
+    # numbers are directly comparable. This is a diagnostic, not a reason to
+    # pick a checkpoint.
+    train_eval_examples = [
+        (part_index, query_index)
+        for part_index, part in enumerate(train_parts)
+        for query_index in range(len(part["query_ids"]))
+    ]
+    train_predictions = predict_all(
+        model, train_parts, train_eval_examples, args.point_count, device
+    )
+    train_metrics = evaluate_ranking(
+        train_parts, train_eval_examples, train_predictions,
+        args.area_tolerance_ratio,
+    )
+    report["train"] = train_metrics
+    print(json.dumps({
+        "train_" + key: value
+        for key, value in train_metrics.items()
+        if key != "per_query"
+    }, ensure_ascii=False, indent=2), flush=True)
     (args.output_dir / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
