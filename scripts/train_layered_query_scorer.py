@@ -631,6 +631,7 @@ def train_model(
         order = list(range(len(train_examples)))
         random.Random(arguments.seed + epoch).shuffle(order)
         losses, area_losses, pair_losses, bce_losses, reg_losses = [], [], [], [], []
+        violation_pair_losses: list[float] = []
         score_stds: list[float] = []
         # One step per part: all queries of that part share the geometry
         # encoding, which is ~3.6x cheaper than scoring them one by one.
@@ -708,11 +709,44 @@ def train_model(
                 )
             else:
                 reg_loss = torch.zeros((), device=device)
+            # Violation pairwise ranking: within one query, a direction with
+            # less violation must score higher than one with more. This is the
+            # ordering-only counterpart to the area pairwise loss above, so
+            # both heads learn order rather than absolute values.
+            target_violation = ratio[0]
+            v_left = torch.randint(
+                0, direction_count, (arguments.pairs_per_step,), device=device
+            )
+            v_right = torch.randint(
+                0, direction_count, (arguments.pairs_per_step,), device=device
+            )
+            v_valid = (target_violation[v_left] - target_violation[v_right]).abs() > 1e-7
+            if v_valid.any():
+                v_left, v_right = v_left[v_valid], v_right[v_valid]
+                v_should_left_be_higher = (
+                    target_violation[v_left] < target_violation[v_right]
+                ).float()
+                v_margin = (
+                    target_violation[v_right] - target_violation[v_left]
+                ).abs()
+                violation_pair_loss = F.binary_cross_entropy_with_logits(
+                    (
+                        -ratio_pred[0, v_left] + ratio_pred[0, v_right]
+                    ) * arguments.pair_scale,
+                    v_should_left_be_higher,
+                    reduction="none",
+                )
+                violation_pair_loss = (
+                    violation_pair_loss * (1.0 + v_margin)
+                ).mean()
+            else:
+                violation_pair_loss = torch.zeros((), device=device)
             loss = (
                 arguments.area_loss_weight * area_loss
                 + arguments.pair_loss_weight * pair_loss
                 + arguments.bce_loss_weight * bce_loss
                 + arguments.reg_loss_weight * reg_loss
+                + arguments.violation_pair_weight * violation_pair_loss
             )
             if arguments.freeze_area:
                 # The area backbone is frozen; only the query heads receive
@@ -720,6 +754,7 @@ def train_model(
                 loss = (
                     arguments.bce_loss_weight * bce_loss
                     + arguments.reg_loss_weight * reg_loss
+                    + arguments.violation_pair_weight * violation_pair_loss
                 )
             # Gradient accumulation: each step still sees one part (so query
             # groups stay intact and memory stays flat), but the optimizer only
@@ -736,6 +771,7 @@ def train_model(
             score_stds.append(float(area_pred[0].std().detach()))
             bce_losses.append(float(bce_loss.detach()))
             reg_losses.append(float(reg_loss.detach()))
+            violation_pair_losses.append(float(violation_pair_loss.detach()))
             accumulated += 1
             if accumulated >= arguments.accumulate_parts:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -783,6 +819,7 @@ def train_model(
                 "score_std": float(np.mean(score_stds)),
                 "bce_loss": float(np.mean(bce_losses)),
                 "reg_loss": float(np.mean(reg_losses)),
+                "violation_pair_loss": float(np.mean(violation_pair_losses)),
                 **{f"val_{k}": v for k, v in metrics.items()},
                 **{f"test_{k}": v for k, v in tracked_metrics.items()},
             })
@@ -825,6 +862,7 @@ def train_model(
                 "score_std": float(np.mean(score_stds)),
                 "bce_loss": float(np.mean(bce_losses)),
                 "reg_loss": float(np.mean(reg_losses)),
+                "violation_pair_loss": float(np.mean(violation_pair_losses)),
                 **{f"test_{k}": v for k, v in tracked_metrics.items()},
             })
             print(json.dumps(history[-1]), flush=True)
@@ -882,6 +920,13 @@ def main() -> None:
     parser.add_argument("--area-loss-weight", type=float, default=0.0)
     parser.add_argument("--bce-loss-weight", type=float, default=0.25)
     parser.add_argument("--reg-loss-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--violation-pair-weight", type=float, default=0.0,
+        help=(
+            "Pairwise ranking loss on the violation score. Use this instead "
+            "of --reg-loss-weight when the head should learn ordering only."
+        ),
+    )
     parser.add_argument(
         "--ratio-epsilon", type=float, default=1e-4,
         help=(

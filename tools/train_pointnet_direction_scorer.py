@@ -16,6 +16,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.distributed as dist
 
 try:
     from tools.train_pointnet_projection_scorer import (
@@ -1223,6 +1224,14 @@ def main() -> None:
         help="Multiplier on the network residual when an anchor is enabled.",
     )
     parser.add_argument("--patience", type=int, default=30)
+    parser.add_argument(
+        "--accumulate-steps", type=int, default=1,
+        help=(
+            "Number of optimizer steps whose gradients are summed before "
+            "updating. Effective batch = batch_shapes x accumulate_steps x "
+            "world_size."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=20261120)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
@@ -1255,6 +1264,16 @@ def main() -> None:
 
     seed_everything(args.seed)
     torch.set_float32_matmul_precision("high")
+    # DDP: launched via torchrun --nproc_per_node=N. Each rank owns one GPU
+    # and sees a disjoint shard of the training parts, so the effective batch
+    # is batch_shapes x accumulate_steps x world_size.
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    distributed = world_size > 1
+    if distributed:
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group("nccl")
     device = torch.device(
         "cuda"
         if args.device == "auto" and torch.cuda.is_available()
@@ -1262,8 +1281,10 @@ def main() -> None:
         if args.device == "auto"
         else args.device
     )
+    if distributed and device.type == "cuda":
+        device = torch.device(f"cuda:{local_rank}")
     generator = torch.Generator(device=device)
-    generator.manual_seed(args.seed)
+    generator.manual_seed(args.seed + rank)
 
     root = Path(__file__).resolve().parents[1]
     dataset_dir = (root / args.dataset).resolve()
@@ -1369,6 +1390,13 @@ def main() -> None:
     if args.anchor_weight:
         zero_last_linear_layer(model)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    train_model = model
+    if distributed:
+        train_model = nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[local_rank],
+            output_device=local_rank,
+        )
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.learning_rate,
@@ -1382,10 +1410,13 @@ def main() -> None:
 
     run_dir = root / "runs" / args.name
     report_dir = root / "reports" / args.name
-    if run_dir.exists() or report_dir.exists():
+    if rank == 0 and (run_dir.exists() or report_dir.exists()):
         parser.error("Existing run/report directory; choose a new --name")
-    run_dir.mkdir(parents=True)
-    report_dir.mkdir(parents=True)
+    if rank == 0:
+        run_dir.mkdir(parents=True)
+        report_dir.mkdir(parents=True)
+    if distributed:
+        dist.barrier()
 
     history: list[dict[str, float]] = []
     best_score = -math.inf
@@ -1395,7 +1426,17 @@ def main() -> None:
     started = time.monotonic()
     for epoch in range(1, args.epochs + 1):
         model.train()
+        # Every rank shuffles identically then takes a strided shard, so the
+        # parts are disjoint across ranks and cover the whole split.
         order = np.random.permutation(len(fit_parts))
+        order = order[rank::world_size]
+        # DDP performs an all-reduce of gradients on every backward pass, so
+        # all ranks must execute exactly the same number of optimizer steps.
+        # With 922 parts over 3 ranks the shards are 308/308/306; truncate
+        # every shard to the shortest one (dropping at most world_size - 1
+        # parts per epoch) to keep the collectives aligned.
+        per_rank_steps = len(fit_parts) // world_size // args.batch_shapes
+        order = order[:per_rank_steps * args.batch_shapes]
         totals = {
             "total": 0.0,
             "mse": 0.0,
@@ -1404,6 +1445,7 @@ def main() -> None:
             "topk": 0.0,
         }
         batches = 0
+        accumulate_count = 0
         for start in range(0, len(order), args.batch_shapes):
             selected = [
                 fit_parts[int(index)]
@@ -1427,7 +1469,7 @@ def main() -> None:
                 augment=True,
                 generator=generator,
             )
-            residual = model(
+            residual = train_model(
                 points,
                 candidate_features,
                 global_features if len(global_mean) else None,
@@ -1492,18 +1534,40 @@ def main() -> None:
                 + args.listwise_weight * listwise_loss
                 + args.topk_weight * topk_loss
             )
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            optimizer.step()
+            # Gradient accumulation: --accumulate-steps batches of
+            # --batch-shapes parts are summed before one optimizer step, so
+            # the effective batch is their product. Each forward still runs
+            # at --batch-shapes, which keeps memory flat on cards that cannot
+            # fit a larger batch.
+            if args.accumulate_steps > 1:
+                (loss / args.accumulate_steps).backward()
+            else:
+                loss.backward()
+            accumulate_count += 1
+            if accumulate_count >= args.accumulate_steps:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                accumulate_count = 0
             totals["total"] += float(loss.item())
             totals["mse"] += float(mse.item())
             totals["rank"] += float(rank_loss.item())
             totals["listwise"] += float(listwise_loss.item())
             totals["topk"] += float(topk_loss.item())
             batches += 1
+        # Flush a trailing partial window so the last parts of an epoch are
+        # not silently dropped.
+        if accumulate_count:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            accumulate_count = 0
         scheduler.step()
 
+        if distributed and rank != 0:
+            # Only rank 0 evaluates, logs and saves. Other ranks just need to
+            # stay in sync for the next epoch's barrier-free loop.
+            continue
         development_predictions = predict_parts(
             model,
             development_parts,
@@ -1581,9 +1645,22 @@ def main() -> None:
             f"best={best_epoch}",
             flush=True,
         )
-        if stale >= args.patience:
+        should_stop = stale >= args.patience
+        if distributed:
+            # Keep every rank in lockstep: rank 0 decides, others follow.
+            stop_flag = torch.tensor(
+                [1 if should_stop else 0], device=device, dtype=torch.int64
+            )
+            dist.broadcast(stop_flag, src=0)
+            should_stop = bool(stop_flag.item())
+        if should_stop:
             break
 
+    if distributed and rank != 0:
+        # Non-zero ranks never evaluate, so they hold no best_state. Their job
+        # ends here; rank 0 writes the checkpoint and the report.
+        dist.destroy_process_group()
+        return
     if best_state is None:
         raise RuntimeError("Training did not produce a checkpoint")
     model.load_state_dict(best_state)
@@ -1892,6 +1969,8 @@ def main() -> None:
         "baseline": metrics["test"]["retained_surface_baseline"],
         "report": str(report_dir),
     }, ensure_ascii=False, indent=2))
+    if distributed:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
