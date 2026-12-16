@@ -721,6 +721,7 @@ def make_model_inputs(
     device: torch.device,
     augment: bool,
     generator: torch.Generator | None,
+    include_areas: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -743,6 +744,11 @@ def make_model_inputs(
         dtype=np.float32,
     )
     targets = np.empty((batch, direction_count), dtype=np.float32)
+    areas = (
+        np.empty((batch, direction_count), dtype=np.float32)
+        if include_areas
+        else None
+    )
     anchors = np.empty((batch, direction_count), dtype=np.float32)
     history_directions = np.empty((batch, 3), dtype=np.float32)
     for index, part in enumerate(parts):
@@ -778,6 +784,8 @@ def make_model_inputs(
                 global_std,
             )
         targets[index] = part["targets"]
+        if areas is not None:
+            areas[index] = part["areas"]
         if part["anchor_scores"].size:
             anchors[index] = part["anchor_scores"]
         else:
@@ -796,6 +804,11 @@ def make_model_inputs(
     candidate_tensor = torch.from_numpy(candidate_features).to(device)
     global_tensor = torch.from_numpy(global_features).to(device)
     targets_tensor = torch.from_numpy(targets).to(device)
+    areas_tensor = (
+        torch.from_numpy(areas).to(device)
+        if areas is not None
+        else None
+    )
     anchors_tensor = torch.from_numpy(anchors).to(device)
     history_tensor = torch.from_numpy(history_directions).to(device)
     if augment:
@@ -818,11 +831,21 @@ def make_model_inputs(
             history_tensor[:, None, :],
             rotations.transpose(1, 2),
         ).squeeze(1)
-    return (
+    common_outputs = (
         points_tensor,
         candidate_tensor,
         global_tensor,
         targets_tensor,
+    )
+    if include_areas:
+        return (
+            *common_outputs,
+            areas_tensor,
+            anchors_tensor,
+            history_tensor,
+        )
+    return (
+        *common_outputs,
         anchors_tensor,
         history_tensor,
     )
@@ -849,6 +872,29 @@ def combine_anchor_residual(
     return residual_scale * residual + anchor_weight * anchors
 
 
+def step_cosine_learning_rate(
+    base_learning_rate: float,
+    minimum_learning_rate: float,
+    step: int,
+    decay_start_step: int,
+    decay_end_step: int,
+) -> float:
+    """Hold the base LR through the start step, then cosine-decay per step."""
+    if decay_end_step <= decay_start_step:
+        raise ValueError("decay_end_step must be greater than decay_start_step")
+    if step <= decay_start_step:
+        return base_learning_rate
+    if step >= decay_end_step:
+        return minimum_learning_rate
+    progress = (step - decay_start_step) / (
+        decay_end_step - decay_start_step
+    )
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return minimum_learning_rate + (
+        base_learning_rate - minimum_learning_rate
+    ) * cosine
+
+
 def listwise_softmax_loss(
     predictions: torch.Tensor,
     targets: torch.Tensor,
@@ -865,6 +911,37 @@ def listwise_softmax_loss(
     return -(
         target_probabilities * log_prediction_probabilities
     ).sum(dim=1).mean()
+
+
+def acceptable_global_listwise_loss(
+    predictions: torch.Tensor,
+    acceptable: torch.Tensor,
+    temperature: float = 0.1,
+) -> torch.Tensor:
+    """Maximize acceptable-candidate probability mass over all directions.
+
+    This is a multi-positive listwise loss:
+
+        -log(sum_{i in G5} softmax(p_i / T))
+
+    The softmax denominator contains every candidate direction, so every
+    direction participates in the global comparison. Unlike the older
+    listwise target-distribution loss, it does not require ranking directions
+    inside G5 or ranking one wrong direction against another.
+    """
+    if temperature <= 0:
+        raise ValueError("Listwise temperature must be positive")
+    if predictions.shape != acceptable.shape:
+        raise ValueError(
+            "Predictions and acceptable mask must have matching shapes"
+        )
+    if not acceptable.any(dim=1).all():
+        raise ValueError("Every shape must have an acceptable direction")
+    scaled = predictions / temperature
+    log_partition = torch.logsumexp(scaled, dim=1)
+    positive_scores = scaled.masked_fill(~acceptable, -torch.inf)
+    positive_log_mass = torch.logsumexp(positive_scores, dim=1)
+    return (log_partition - positive_log_mass).mean()
 
 
 def topk_pairwise_loss(
@@ -920,6 +997,140 @@ def topk_pairwise_loss(
     return losses[valid].sum() / gaps[valid].sum().clamp_min(1e-9)
 
 
+def acceptable_set_mask(
+    areas: torch.Tensor,
+    relative_tolerance: float,
+    absolute_tolerance: float,
+    fallback_count: int = 5,
+) -> torch.Tensor:
+    """Accept the union of near-oracle and lowest-area directions.
+
+    Every direction within the relative/absolute area tolerance is accepted.
+    The ``fallback_count`` lowest-area directions are also accepted, ensuring
+    at least five acceptable candidates even when the tolerance set is small.
+
+    For a zero-area oracle, the absolute tolerance defines the near-oracle
+    set because a relative threshold would remain zero.
+    """
+    if areas.ndim != 2 or fallback_count < 1:
+        raise ValueError("areas must be [batch, candidates] and count positive")
+    minimum = areas.min(dim=1, keepdim=True).values
+    threshold = torch.where(
+        minimum > 0,
+        minimum * (1.0 + relative_tolerance),
+        minimum + absolute_tolerance,
+    )
+    near_oracle = areas <= threshold
+    candidate_count = min(fallback_count, areas.shape[1])
+    lowest_indices = torch.topk(
+        areas,
+        k=candidate_count,
+        dim=1,
+        largest=False,
+        sorted=False,
+    ).indices
+    lowest_mask = torch.zeros_like(near_oracle).scatter_(
+        1,
+        lowest_indices,
+        True,
+    )
+    return near_oracle | lowest_mask
+
+
+def top1_hit_loss(
+    scores: torch.Tensor,
+    acceptable: torch.Tensor,
+    margin: float,
+    negative_samples: int = 16,
+) -> torch.Tensor:
+    """Push the best acceptable direction above the hardest wrong directions.
+
+    Comparing against one tied hard negative gives an unstable, sparse
+    gradient when all candidates start with nearly equal scores. Averaging
+    over the highest-scoring ``negative_samples`` wrong directions keeps the
+    same Top-1 objective while distributing the early gradient across the
+    acceptable boundary.
+    """
+    if negative_samples < 1:
+        raise ValueError("negative_samples must be positive")
+    neg_inf = torch.finfo(scores.dtype).min
+    best_good = scores.masked_fill(~acceptable, neg_inf).amax(dim=1)
+    negative_scores = scores.masked_fill(acceptable, neg_inf)
+    negative_count = min(negative_samples, scores.shape[1] - 1)
+    hard_negative = torch.topk(
+        negative_scores,
+        k=negative_count,
+        dim=1,
+    ).values
+    valid = hard_negative > neg_inf / 2
+    losses = F.softplus(
+        margin + hard_negative - best_good[:, None]
+    ) * valid
+    return (losses.sum(dim=1) / valid.sum(dim=1).clamp_min(1)).mean()
+
+
+def topk_coverage_margin_loss(
+    scores: torch.Tensor,
+    acceptable: torch.Tensor,
+    k: int,
+    margin: float,
+    negative_samples: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Margin objective for acceptable directions inside the predicted top-k.
+
+    The top-k acceptable scores are compared with the hardest wrong
+    directions. Using multiple hard negatives avoids the noisy symmetry
+    breaking of a single argmax/topk boundary when candidate scores are tied
+    at initialization, while still optimizing how many acceptable directions
+    reach top-k.
+
+    Only q <= n_acceptable positive ranks are active per part. Returns the
+    mean loss and the hard (detached) mean count of acceptable directions in
+    top-k.
+    """
+    if k < 1 or k > scores.shape[1]:
+        raise ValueError("k must be between 1 and the candidate count")
+    if negative_samples < 1:
+        raise ValueError("negative_samples must be positive")
+    dtype = scores.dtype
+    device = scores.device
+    neg_fill = torch.finfo(dtype).min
+    n_acceptable = acceptable.sum(dim=1)
+    positive = scores.masked_fill(~acceptable, neg_fill)
+    negative = scores.masked_fill(acceptable, neg_fill)
+    positive_top = torch.topk(positive, k=k, dim=1).values
+    negative_count = min(negative_samples, scores.shape[1] - 1)
+    negative_top = torch.topk(
+        negative,
+        k=negative_count,
+        dim=1,
+    ).values
+    q_values = torch.arange(1, k + 1, device=device)
+    valid = q_values.unsqueeze(0) <= n_acceptable.unsqueeze(1)
+    comparisons = (
+        margin
+        + negative_top[:, :, None]
+        - positive_top[:, None, :]
+    )
+    valid_negative = negative_top > neg_fill / 2
+    valid_pairs = (
+        valid_negative[:, :, None]
+        & valid[:, None, :]
+    )
+    safe_comparisons = torch.where(
+        valid_pairs,
+        comparisons,
+        torch.zeros_like(comparisons),
+    )
+    terms = F.softplus(safe_comparisons) * valid_pairs
+    per_part = terms.sum(dim=(1, 2)) / valid_pairs.sum(
+        dim=(1, 2)
+    ).clamp_min(1).to(dtype)
+    topk_indices = torch.topk(scores, k=k, dim=1).indices
+    inside = acceptable.gather(1, topk_indices).sum(dim=1).to(dtype)
+    return per_part.mean(), inside.mean()
+
+
 def development_selection_score(metrics: dict[str, Any]) -> float:
     """Select checkpoints by practical Top-K support-area quality."""
     def ratio_quality(name: str) -> float:
@@ -955,6 +1166,7 @@ def evaluate_and_maybe_stop(
     stale: int,
     global_step: int,
     started: float,
+    max_steps: int = 0,
 ) -> tuple:
     """Run the dev evaluation at the current step and sync the stop decision.
 
@@ -985,6 +1197,18 @@ def evaluate_and_maybe_stop(
     development_rows = enriched_rows(development_predictions, development_parts)
     development_metrics = summarise_rows(development_rows)
     current_score = development_selection_score(development_metrics)
+    acceptable_counts = []
+    for prediction, part in zip(development_predictions, development_parts):
+        acceptable = acceptable_set_mask(
+            torch.as_tensor(np.asarray(part["areas"], dtype=np.float32))[None, :],
+            args.acceptable_relative_tolerance,
+            args.acceptable_absolute_tolerance,
+            args.coverage_k,
+        )
+        top5 = np.argsort(-prediction)[: args.coverage_k]
+        acceptable_counts.append(
+            int(acceptable[0, torch.as_tensor(top5)].sum().item())
+        )
     row = {
         "step": global_step,
         "validation_spearman": development_metrics["spearman_median"],
@@ -1000,14 +1224,51 @@ def evaluate_and_maybe_stop(
         "validation_top5_within_10pct": development_metrics["top5_within_10pct_rate"],
         "validation_top10_within_5pct": development_metrics["top10_within_5pct_rate"],
         "validation_top10_within_10pct": development_metrics["top10_within_10pct_rate"],
+        "validation_acceptable_in_top5_mean": float(np.mean(acceptable_counts)),
         "validation_selection_score": current_score,
         "elapsed_seconds": time.monotonic() - started,
     }
     history.append(row)
+    # Every evaluation point gets its own immutable checkpoint so later runs
+    # can never overwrite an earlier one, and so any step can be re-evaluated.
+    if rank == 0:
+        step_state = {
+            key: value.detach().cpu().clone()
+            for key, value in model.state_dict().items()
+        }
+        torch.save(
+            {"epoch": global_step, "model_state_dict": step_state},
+            run_dir / f"step_{global_step:08d}.pt",
+        )
     if tensorboard_writer is not None:
-        for key, value in row.items():
-            if key.startswith("validation_"):
-                tensorboard_writer.add_scalar(f"test/{key}", value, global_step)
+        # Split metrics into named groups so the headline Top-K numbers are
+        # visually separate from global ranking and training diagnostics.
+        headline = {
+            "top1_within_5pct": "validation_top1_within_5pct",
+            "top5_within_5pct": "validation_top5_within_5pct",
+            "top10_within_5pct": "validation_top10_within_5pct",
+            "top1_area_ratio": "validation_top1_area_ratio",
+        }
+        ranking = {
+            "spearman": "validation_spearman",
+            "ndcg_at_5": "validation_ndcg_at_5",
+            "top1_regret": "validation_top1_regret",
+            "top5_regret": "validation_top5_regret",
+        }
+        for group, mapping in (
+            ("headline", headline),
+            ("ranking", ranking),
+        ):
+            for name, key in mapping.items():
+                tensorboard_writer.add_scalar(
+                    f"test/{group}/{name}", row[key], global_step
+                )
+        if "validation_acceptable_in_top5_mean" in row:
+            tensorboard_writer.add_scalar(
+                "test/headline/acceptable_in_top5",
+                row["validation_acceptable_in_top5_mean"],
+                global_step,
+            )
 
     if current_score > best_score:
         best_score = current_score
@@ -1033,14 +1294,27 @@ def evaluate_and_maybe_stop(
         f"best={best_epoch}",
         flush=True,
     )
+    reached_max_steps = max_steps > 0 and global_step >= max_steps
     if distributed:
         stop_flag = torch.tensor(
-            [1 if stale >= args.patience else 0], device=device, dtype=torch.int64
+            [
+                1
+                if (
+                    (args.patience > 0 and stale >= args.patience)
+                    or reached_max_steps
+                )
+                else 0
+            ],
+            device=device,
+            dtype=torch.int64,
         )
         dist.broadcast(stop_flag, src=0)
         should_stop = bool(stop_flag.item())
     else:
-        should_stop = stale >= args.patience
+        should_stop = (
+            (args.patience > 0 and stale >= args.patience)
+            or reached_max_steps
+        )
     model.train()
     return best_state, best_score, best_epoch, stale, should_stop
 
@@ -1298,7 +1572,55 @@ def main() -> None:
             "dataset's split.json."
         ),
     )
-    parser.add_argument("--epochs", type=int, default=120)
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=120,
+        help="Maximum epochs; set 0 to run until manually stopped.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=0,
+        help=(
+            "Optional hard stop at this global optimizer step. If that step "
+            "is also an evaluation point, the checkpoint and test metrics "
+            "are written before all DDP ranks exit. 0 disables the limit."
+        ),
+    )
+    parser.add_argument(
+        "--lr-decay-epochs",
+        type=int,
+        default=0,
+        help=(
+            "Cosine-decay horizon in epochs. After the horizon the minimum "
+            "learning rate is held. 0 follows --epochs, or 120 when --epochs=0."
+        ),
+    )
+    parser.add_argument(
+        "--lr-decay-start-step",
+        type=int,
+        default=-1,
+        help=(
+            "Optional absolute optimizer step where step-based cosine decay "
+            "starts. Hold the base learning rate through this step."
+        ),
+    )
+    parser.add_argument(
+        "--lr-decay-end-step",
+        type=int,
+        default=-1,
+        help=(
+            "Optional absolute optimizer step where step-based cosine decay "
+            "reaches its minimum learning rate."
+        ),
+    )
+    parser.add_argument(
+        "--start-step",
+        type=int,
+        default=0,
+        help="Global step offset when warm-starting from an existing run.",
+    )
     parser.add_argument("--batch-shapes", type=int, default=16)
     parser.add_argument("--point-count", type=int, default=4096)
     parser.add_argument("--point-embedding-dim", type=int, default=1024)
@@ -1319,6 +1641,57 @@ def main() -> None:
     parser.add_argument("--topk-positive-count", type=int, default=10)
     parser.add_argument("--topk-pairwise-samples", type=int, default=64)
     parser.add_argument(
+        "--hit-weight", type=float, default=0.0,
+        help="Weight on the Top-1 hit loss (hard negative vs. best in G_5).",
+    )
+    parser.add_argument(
+        "--coverage-weight", type=float, default=0.0,
+        help="Weight on the Top-5 coverage margin loss.",
+    )
+    parser.add_argument(
+        "--global-listwise-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight on the multi-positive acceptable-set listwise loss "
+            "against all candidate directions."
+        ),
+    )
+    parser.add_argument(
+        "--loss-negative-samples",
+        type=int,
+        default=16,
+        help=(
+            "Number of highest-scoring wrong directions compared against "
+            "acceptable directions in each Top-K loss."
+        ),
+    )
+    parser.add_argument(
+        "--acceptable-relative-tolerance", type=float, default=0.05,
+        help="Accept the union of the lowest coverage-k areas and areas "
+             "within this fraction of the oracle area. Default 0.05 matches "
+             "the evaluation's within_5pct metric.",
+    )
+    parser.add_argument(
+        "--acceptable-absolute-tolerance", type=float, default=0.0,
+        help="Optional near-oracle area tolerance for zero-oracle parts, in mm^2. "
+             "The lowest-area five remain acceptable regardless.",
+    )
+    parser.add_argument("--hit-margin", type=float, default=0.5)
+    parser.add_argument("--coverage-k", type=int, default=5)
+    parser.add_argument(
+        "--coverage-margin", type=float, default=0.2,
+        help="Margin between the acceptable and unacceptable scores in the "
+             "Top-K coverage loss.",
+    )
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Warm-start the model from a saved checkpoint (for example the "
+             "area backbone from an earlier run).",
+    )
+    parser.add_argument(
         "--anchor-weight",
         type=float,
         default=0.0,
@@ -1333,7 +1706,12 @@ def main() -> None:
         default=1.0,
         help="Multiplier on the network residual when an anchor is enabled.",
     )
-    parser.add_argument("--patience", type=int, default=30)
+    parser.add_argument(
+        "--patience",
+        type=int,
+        default=30,
+        help="Early-stop patience in evaluations; set 0 to disable.",
+    )
     parser.add_argument(
         "--eval-every", type=int, default=1,
         help="Run the dev evaluation every N epochs (the final epoch is "
@@ -1370,12 +1748,59 @@ def main() -> None:
         help="Keep a numbered checkpoint for every epoch (epoch_001.pt, ...).",
     )
     args = parser.parse_args()
-    if args.epochs < 1 or args.batch_shapes < 1 or args.point_count < 16:
-        parser.error("epochs, batch-shapes, and point-count must be positive")
+    if (
+        args.epochs < 0
+        or args.max_steps < 0
+        or args.start_step < 0
+        or args.lr_decay_epochs < 0
+    ):
+        parser.error(
+            "epochs, max-steps, start-step, and lr-decay-epochs "
+            "must be non-negative"
+        )
+    if args.max_steps and args.start_step >= args.max_steps:
+        parser.error("start-step must be lower than max-steps")
+    step_lr_enabled = (
+        args.lr_decay_start_step >= 0
+        or args.lr_decay_end_step >= 0
+    )
+    if step_lr_enabled and (
+        args.lr_decay_start_step < 0
+        or args.lr_decay_end_step <= args.lr_decay_start_step
+    ):
+        parser.error(
+            "lr-decay-start-step and lr-decay-end-step must both be set, "
+            "with end greater than start"
+        )
+    if args.batch_shapes < 1 or args.point_count < 16:
+        parser.error("batch-shapes and point-count must be positive")
     if args.mse_weight < 0 or args.pairwise_weight < 0:
         parser.error("MSE and pairwise weights must be non-negative")
     if args.listwise_weight < 0 or args.topk_weight < 0:
         parser.error("Listwise and Top-K weights must be non-negative")
+    if (
+        args.hit_weight < 0
+        or args.coverage_weight < 0
+        or args.global_listwise_weight < 0
+    ):
+        parser.error(
+            "Hit, coverage, and global-listwise weights must be non-negative"
+        )
+    if args.loss_negative_samples < 1:
+        parser.error("loss-negative-samples must be positive")
+    if (
+        args.acceptable_relative_tolerance < 0
+        or args.acceptable_absolute_tolerance < 0
+    ):
+        parser.error("Acceptable-area tolerances must be non-negative")
+    if args.hit_margin < 0:
+        parser.error("Hit margin must be non-negative")
+    if args.coverage_k < 1:
+        parser.error("Coverage k must be positive")
+    if args.coverage_margin < 0:
+        parser.error("Coverage margin must be non-negative")
+    if args.patience < 0:
+        parser.error("Patience must be non-negative")
     if args.listwise_temperature <= 0:
         parser.error("Listwise temperature must be positive")
     if (
@@ -1536,6 +1961,17 @@ def main() -> None:
             global_feature_dim=len(global_mean),
             dropout=args.dropout,
         ).to(device)
+    if args.init_from is not None:
+        init_path = (root / args.init_from).resolve()
+        initial = torch.load(init_path, map_location="cpu")
+        initial_state = initial.get("model_state_dict", initial)
+        initial_state = {
+            key.removeprefix("module."): value
+            for key, value in initial_state.items()
+        }
+        model.load_state_dict(initial_state)
+        if rank == 0:
+            print(f"warm-started model weights from {init_path}", flush=True)
     if args.anchor_weight:
         zero_last_linear_layer(model)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
@@ -1551,10 +1987,17 @@ def main() -> None:
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=args.epochs,
-        eta_min=args.learning_rate * 0.02,
+    lr_decay_epochs = args.lr_decay_epochs or (
+        args.epochs if args.epochs > 0 else 120
+    )
+    scheduler = (
+        None
+        if step_lr_enabled
+        else torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=lr_decay_epochs,
+            eta_min=args.learning_rate * 0.02,
+        )
     )
 
     run_dir = root / "runs" / args.name
@@ -1564,6 +2007,17 @@ def main() -> None:
     if rank == 0:
         run_dir.mkdir(parents=True)
         report_dir.mkdir(parents=True)
+        # Keep the exact launch arguments from the start of the run. The
+        # richer final config.json is written after training, so this file
+        # still makes an interrupted run reproducible.
+        launch_arguments = {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in vars(args).items()
+        }
+        (run_dir / "launch_args.json").write_text(
+            json.dumps(launch_arguments, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     if distributed:
         dist.barrier()
     tensorboard_writer = None
@@ -1581,9 +2035,11 @@ def main() -> None:
     best_state = None
     stale = 0
     started = time.monotonic()
-    global_step = 0
+    global_step = args.start_step
     step_level_stop = False
-    for epoch in range(1, args.epochs + 1):
+    epoch = 0
+    while args.epochs == 0 or epoch < args.epochs:
+        epoch += 1
         model.train()
         # Every rank shuffles identically then takes a strided shard, so the
         # parts are disjoint across ranks and cover the whole split.
@@ -1602,10 +2058,25 @@ def main() -> None:
             "rank": 0.0,
             "listwise": 0.0,
             "topk": 0.0,
+            "hit": 0.0,
+            "coverage": 0.0,
+            "global_listwise": 0.0,
+            "acceptable_in_topk": 0.0,
+            "score_spread": 0.0,
         }
         batches = 0
         accumulate_count = 0
         for start in range(0, len(order), args.batch_shapes):
+            if step_lr_enabled:
+                learning_rate = step_cosine_learning_rate(
+                    args.learning_rate,
+                    args.learning_rate * 0.02,
+                    global_step + 1,
+                    args.lr_decay_start_step,
+                    args.lr_decay_end_step,
+                )
+                for parameter_group in optimizer.param_groups:
+                    parameter_group["lr"] = learning_rate
             selected = [
                 fit_parts[int(index)]
                 for index in order[start:start + args.batch_shapes]
@@ -1615,6 +2086,7 @@ def main() -> None:
                 candidate_features,
                 global_features,
                 targets,
+                areas,
                 anchors,
                 _,
             ) = make_model_inputs(
@@ -1627,6 +2099,7 @@ def main() -> None:
                 device,
                 augment=True,
                 generator=generator,
+                include_areas=True,
             )
             residual = train_model(
                 points,
@@ -1687,11 +2160,73 @@ def main() -> None:
                 if args.topk_weight
                 else torch.zeros((), device=device)
             )
+            if (
+                args.hit_weight
+                or args.coverage_weight
+                or args.global_listwise_weight
+            ):
+                acceptable = acceptable_set_mask(
+                    areas,
+                    args.acceptable_relative_tolerance,
+                    args.acceptable_absolute_tolerance,
+                    args.coverage_k,
+                )
+                topk_indices = torch.topk(
+                    predictions,
+                    k=min(args.coverage_k, candidates),
+                    dim=1,
+                ).indices
+                acceptable_in_topk = (
+                    acceptable.gather(1, topk_indices)
+                    .sum(dim=1)
+                    .to(predictions.dtype)
+                    .mean()
+                    .detach()
+                )
+            hit_loss = (
+                top1_hit_loss(
+                    predictions,
+                    acceptable,
+                    args.hit_margin,
+                    args.loss_negative_samples,
+                )
+                if args.hit_weight
+                else torch.zeros((), device=device)
+            )
+            if args.coverage_weight:
+                coverage_loss, acceptable_in_topk = topk_coverage_margin_loss(
+                    predictions,
+                    acceptable,
+                    args.coverage_k,
+                    args.coverage_margin,
+                    args.loss_negative_samples,
+                )
+                acceptable_in_topk = acceptable_in_topk.detach()
+            else:
+                coverage_loss = torch.zeros((), device=device)
+                if not (
+                    args.hit_weight
+                    or args.coverage_weight
+                    or args.global_listwise_weight
+                ):
+                    acceptable_in_topk = torch.zeros((), device=device)
+            global_listwise_loss = (
+                acceptable_global_listwise_loss(
+                    predictions,
+                    acceptable,
+                    args.listwise_temperature,
+                )
+                if args.global_listwise_weight
+                else torch.zeros((), device=device)
+            )
             loss = (
                 args.mse_weight * mse
                 + args.pairwise_weight * rank_loss
                 + args.listwise_weight * listwise_loss
                 + args.topk_weight * topk_loss
+                + args.hit_weight * hit_loss
+                + args.coverage_weight * coverage_loss
+                + args.global_listwise_weight * global_listwise_loss
             )
             # Gradient accumulation: --accumulate-steps batches of
             # --batch-shapes parts are summed before one optimizer step, so
@@ -1710,6 +2245,17 @@ def main() -> None:
                 accumulate_count = 0
             totals["total"] += float(loss.item())
             totals["mse"] += float(mse.item())
+            totals["hit"] += float(hit_loss.item())
+            totals["coverage"] += float(coverage_loss.item())
+            totals["global_listwise"] += float(
+                global_listwise_loss.item()
+            )
+            totals["acceptable_in_topk"] += float(acceptable_in_topk.item())
+            totals["score_spread"] += float(
+                (
+                    predictions.amax(dim=1) - predictions.amin(dim=1)
+                ).mean().item()
+            )
             totals["rank"] += float(rank_loss.item())
             totals["listwise"] += float(listwise_loss.item())
             totals["topk"] += float(topk_loss.item())
@@ -1717,16 +2263,49 @@ def main() -> None:
             global_step += 1
             if rank == 0 and tensorboard_writer is not None:
                 tensorboard_writer.add_scalar(
-                    "train/loss", float(loss.item()), global_step
+                    "train/optimization/total_loss", float(loss.item()), global_step
                 )
                 tensorboard_writer.add_scalar(
-                    "train/rank_loss", float(rank_loss.item()), global_step
+                    "train/optimization/lr",
+                    optimizer.param_groups[0]["lr"],
+                    global_step,
                 )
                 tensorboard_writer.add_scalar(
-                    "train/topk_loss", float(topk_loss.item()), global_step
+                    "train/optimization/mse", float(mse.item()), global_step
                 )
                 tensorboard_writer.add_scalar(
-                    "train/lr", scheduler.get_last_lr()[0], global_step
+                    "train/objectives/top1_hit", float(hit_loss.item()), global_step
+                )
+                tensorboard_writer.add_scalar(
+                    "train/objectives/top5_coverage",
+                    float(coverage_loss.item()),
+                    global_step,
+                )
+                tensorboard_writer.add_scalar(
+                    "train/objectives/top5_global_listwise",
+                    float(global_listwise_loss.item()),
+                    global_step,
+                )
+                tensorboard_writer.add_scalar(
+                    "train/objectives/acceptable_in_top5",
+                    float(acceptable_in_topk.item()),
+                    global_step,
+                )
+                tensorboard_writer.add_scalar(
+                    "train/objectives/score_spread",
+                    float(
+                        (
+                            predictions.amax(dim=1)
+                            - predictions.amin(dim=1)
+                        ).mean().item()
+                    ),
+                    global_step,
+                )
+                tensorboard_writer.add_scalar(
+                    "train/objectives/pairwise", float(rank_loss.item()), global_step
+                )
+                tensorboard_writer.add_scalar(
+                    "train/objectives/legacy_topk", float(topk_loss.item()), global_step
                 )
             # Step-based evaluation: every rank reaches this point at the
             # same global_step, so the rank-0 evaluation plus broadcast
@@ -1752,6 +2331,7 @@ def main() -> None:
                     stale,
                     global_step,
                     started,
+                    args.max_steps,
                 )
                 (
                     best_state,
@@ -1772,11 +2352,15 @@ def main() -> None:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             accumulate_count = 0
-        scheduler.step()
+        if scheduler is not None and epoch <= lr_decay_epochs:
+            scheduler.step()
 
         evaluate_this_epoch = (
             not args.eval_every_steps
-            and (epoch % args.eval_every == 0 or epoch == args.epochs)
+            and (
+                epoch % args.eval_every == 0
+                or (args.epochs > 0 and epoch == args.epochs)
+            )
         )
         # Save the rolling checkpoint on every epoch so a killed or stopped
         # run never loses more than one epoch of progress.
@@ -1791,7 +2375,14 @@ def main() -> None:
             "train_rank_loss": totals["rank"] / batches,
             "train_listwise_loss": totals["listwise"] / batches,
             "train_topk_loss": totals["topk"] / batches,
-            "learning_rate": scheduler.get_last_lr()[0],
+            "train_hit_loss": totals["hit"] / batches,
+            "train_coverage_loss": totals["coverage"] / batches,
+            "train_global_listwise_loss": (
+                totals["global_listwise"] / batches
+            ),
+            "train_acceptable_in_topk": totals["acceptable_in_topk"] / batches,
+            "train_score_spread": totals["score_spread"] / batches,
+            "learning_rate": optimizer.param_groups[0]["lr"],
             "elapsed_seconds": time.monotonic() - started,
         }
         if rank == 0:
@@ -1812,6 +2403,9 @@ def main() -> None:
                     f"loss={train_summary['train_total_loss']:.5f} "
                     f"rank={train_summary['train_rank_loss']:.5f} "
                     f"topk={train_summary['train_topk_loss']:.5f} "
+                    f"hit={train_summary['train_hit_loss']:.4f} "
+                    f"cov={train_summary['train_coverage_loss']:.4f} "
+                    f"in5={train_summary['train_acceptable_in_topk']:.2f} "
                     f"lr={train_summary['learning_rate']:.2e}",
                     flush=True,
                 )
@@ -1881,7 +2475,7 @@ def main() -> None:
                 / development_metrics["count"]
             ),
             "validation_selection_score": current_score,
-            "learning_rate": scheduler.get_last_lr()[0],
+            "learning_rate": optimizer.param_groups[0]["lr"],
             "elapsed_seconds": time.monotonic() - started,
         }
         history.append(row)
@@ -1911,7 +2505,7 @@ def main() -> None:
             f"best={best_epoch}",
             flush=True,
         )
-        should_stop = stale >= args.patience
+        should_stop = args.patience > 0 and stale >= args.patience
         if distributed:
             # Keep every rank in lockstep: rank 0 decides, others follow.
             stop_flag = torch.tensor(
@@ -2136,7 +2730,10 @@ def main() -> None:
         "dataset": str(dataset_dir),
         "split_file": str(split_path),
         "epochs": args.epochs,
+        "max_steps": args.max_steps,
+        "start_step": args.start_step,
         "batch_shapes": args.batch_shapes,
+        "accumulate_steps": args.accumulate_steps,
         "point_count": args.point_count,
         "point_channels": 6,
         "candidate_input_dim": 3 + len(prior_mean),
@@ -2176,6 +2773,14 @@ def main() -> None:
         ),
         "dropout": args.dropout,
         "learning_rate": args.learning_rate,
+        "lr_decay_epochs": lr_decay_epochs,
+        "lr_decay_start_step": (
+            args.lr_decay_start_step if step_lr_enabled else None
+        ),
+        "lr_decay_end_step": (
+            args.lr_decay_end_step if step_lr_enabled else None
+        ),
+        "lr_minimum": args.learning_rate * 0.02,
         "weight_decay": args.weight_decay,
         "pairwise_weight": args.pairwise_weight,
         "pairwise_samples": args.pairwise_samples,
@@ -2185,9 +2790,20 @@ def main() -> None:
         "topk_weight": args.topk_weight,
         "topk_positive_count": args.topk_positive_count,
         "topk_pairwise_samples": args.topk_pairwise_samples,
+        "hit_weight": args.hit_weight,
+        "hit_margin": args.hit_margin,
+        "coverage_weight": args.coverage_weight,
+        "coverage_margin": args.coverage_margin,
+        "coverage_k": args.coverage_k,
+        "global_listwise_weight": args.global_listwise_weight,
+        "loss_negative_samples": args.loss_negative_samples,
+        "acceptable_relative_tolerance": args.acceptable_relative_tolerance,
+        "acceptable_absolute_tolerance": args.acceptable_absolute_tolerance,
         "anchor_weight": args.anchor_weight,
         "residual_scale": args.residual_scale,
         "patience": args.patience,
+        "no_dev": args.no_dev,
+        "eval_every_steps": args.eval_every_steps,
         "seed": args.seed,
         "device": str(device),
         "parameters": parameter_count,

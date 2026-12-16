@@ -11,10 +11,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from tools.train_pointnet_direction_scorer import (
     PointDirectionInteractionScorer,
@@ -55,7 +61,14 @@ def main() -> None:
 
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     model_state = checkpoint["model_state_dict"]
-    config = checkpoint.get("config", {})
+    config = checkpoint.get("config") or {}
+    if not config:
+        # Training checkpoints intentionally store weights only. The run
+        # directory keeps the exact command-line configuration needed to
+        # rebuild the architecture.
+        run_config_path = checkpoint_path.parent / "config.json"
+        if run_config_path.is_file():
+            config = json.loads(run_config_path.read_text(encoding="utf-8"))
     architecture = config.get("architecture", "point_direction")
     if architecture == "point_direction":
         model = PointDirectionInteractionScorer(
@@ -84,6 +97,10 @@ def main() -> None:
     print(f"architecture: {architecture}")
     print(f"test parts: {len(test_parts)}")
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+    inference_started = time.monotonic()
     predictions = predict_parts(
         model,
         test_parts,
@@ -96,6 +113,9 @@ def main() -> None:
         anchor_weight=0.0,
         residual_scale=1.0,
     )
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    inference_seconds = time.monotonic() - inference_started
     rows = enriched_rows(predictions, test_parts)
     metrics = summarise_rows(rows)
     report_dir = root / "reports" / args.name
@@ -105,6 +125,24 @@ def main() -> None:
             {
                 "checkpoint": str(checkpoint_path),
                 "checkpoint_epoch": checkpoint_epoch,
+                "dataset": str(dataset_dir),
+                "part_count": len(test_parts),
+                "timing": {
+                    "test_model_forward_seconds": inference_seconds,
+                    "test_model_forward_milliseconds_per_part": (
+                        1000.0 * inference_seconds / len(test_parts)
+                    ),
+                    "peak_cuda_allocated_bytes": (
+                        int(torch.cuda.max_memory_allocated(device))
+                        if device.type == "cuda"
+                        else None
+                    ),
+                    "peak_cuda_reserved_bytes": (
+                        int(torch.cuda.max_memory_reserved(device))
+                        if device.type == "cuda"
+                        else None
+                    ),
+                },
                 "test": metrics,
             },
             ensure_ascii=False,
