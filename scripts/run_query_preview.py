@@ -126,21 +126,30 @@ def main() -> None:
 
     vertices, faces = read_mesh(args.mesh.resolve())
     query = read_query(args.query.resolve(), len(faces))
+    _, face_normals, face_areas = triangle_geometry(vertices, faces)
+    selected_surface_area_mm2 = float(
+        face_areas[query["face_indices"]].sum()
+    )
     runtime = QueryCheckpointRuntime(args.bundle.resolve())
     points, normals, query_mask = sample_inputs(
         vertices, faces, query["face_indices"], runtime.point_count, args.seed
     )
     conditioned = runtime.predict(
-        points, normals, query_mask, args.top_k, args.threshold
+        points,
+        normals,
+        query_mask,
+        args.top_k,
+        args.threshold,
+        protected_surface_area_mm2=selected_surface_area_mm2,
     )
     no_query = runtime.predict(
         points, normals, np.zeros_like(query_mask), args.top_k, args.threshold,
         allow_empty_query=True,
+        protected_surface_area_mm2=selected_surface_area_mm2,
     )
 
     rules = json.loads(args.rules.resolve().read_text(encoding="utf-8"))
     limits = process_config(rules, args.material, args.process_mode)
-    _, face_normals, face_areas = triangle_geometry(vertices, faces)
     recognized = recognize_features(
         vertices, faces, np.asarray([0.0, 0.0, 1.0]),
         limits["horizontal_hole_diameter_threshold_mm"],
@@ -187,7 +196,7 @@ def main() -> None:
         "mesh_path": str(args.mesh.resolve()),
         "triangle_count": int(len(faces)),
         "selected_face_count": int(len(query["face_indices"])),
-        "selected_area_mm2": float(face_areas[query["face_indices"]].sum()),
+        "selected_area_mm2": selected_surface_area_mm2,
         "query_mask_point_count": int(query_mask.sum()),
         "feature_text": "user-selected protected faces",
         "condition_oracle_area_mm2": None,

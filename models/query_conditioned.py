@@ -29,6 +29,8 @@ class PointDirectionInteractionScorer(nn.Module):
         query_area_hidden_dim: int = 64,
         enable_violation_area_head: bool = False,
         violation_area_hidden_dim: int = 64,
+        enable_violation_ranking_head: bool = False,
+        violation_ranking_hidden_dim: int = 64,
         score_head_style: str = "linear",
     ) -> None:
         super().__init__()
@@ -41,6 +43,7 @@ class PointDirectionInteractionScorer(nn.Module):
             or query_hidden_dim < 1
             or query_area_hidden_dim < 1
             or violation_area_hidden_dim < 1
+            or violation_ranking_hidden_dim < 1
             or conditioning_stages < 1
         ):
             raise ValueError("Direction, chunk and head dimensions must be positive")
@@ -48,6 +51,7 @@ class PointDirectionInteractionScorer(nn.Module):
             raise ValueError("score_head_style must be 'linear' or 'mlp'")
         self.candidate_chunk_size = candidate_chunk_size
         self.conditioning_stages = int(conditioning_stages)
+        self.dropout = float(dropout)
         self.query_point_pool = query_point_pool
         self.query_area_hidden_dim = int(query_area_hidden_dim)
         self.query_support_angle_feature = query_support_angle_feature
@@ -177,6 +181,11 @@ class PointDirectionInteractionScorer(nn.Module):
             if enable_violation_area_head
             else None
         )
+        self.violation_ranking_head = (
+            self._make_query_head(violation_ranking_hidden_dim)
+            if enable_violation_ranking_head
+            else None
+        )
 
     def _make_query_head(self, hidden_dim: int) -> nn.Sequential:
         return nn.Sequential(
@@ -186,7 +195,7 @@ class PointDirectionInteractionScorer(nn.Module):
             ),
             nn.SiLU(inplace=True),
             nn.LayerNorm(hidden_dim),
-            nn.Dropout(0.1),
+            nn.Dropout(self.dropout),
             nn.Linear(hidden_dim, 1),
         )
 
@@ -322,11 +331,71 @@ class PointDirectionInteractionScorer(nn.Module):
 
     def forward(
         self,
-        points: torch.Tensor,
-        candidate_features: torch.Tensor,
+        points: torch.Tensor | None,
+        candidate_features: torch.Tensor | None,
         global_features: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        *,
+        query_masks: torch.Tensor | None = None,
+        query_inputs: torch.Tensor | None = None,
+        return_violation_logits: bool = False,
+        return_violation_ranking_scores: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if query_inputs is not None:
+            if return_violation_ranking_scores:
+                if (
+                    self.query_head is None
+                    or self.violation_ranking_head is None
+                ):
+                    raise RuntimeError(
+                        "Violation classifier and ranking head must be enabled"
+                    )
+                violation_logits = self.query_head(query_inputs).squeeze(-1)
+                violation_ranking_scores = (
+                    self.violation_ranking_head(query_inputs).squeeze(-1)
+                )
+                return (
+                    torch.zeros_like(violation_ranking_scores),
+                    violation_logits,
+                    violation_ranking_scores,
+                )
+            if self.violation_area_head is None:
+                raise RuntimeError("Violation area head was not enabled")
+            normalized_violation_area = F.softplus(
+                self.violation_area_head(query_inputs).squeeze(-1)
+            )
+            if return_violation_logits:
+                if self.query_head is None:
+                    raise RuntimeError(
+                        "Violation classifier was not enabled"
+                    )
+                violation_logits = self.query_head(query_inputs).squeeze(-1)
+                return (
+                    torch.zeros_like(normalized_violation_area),
+                    normalized_violation_area,
+                    violation_logits,
+                )
+            # The support-area score is irrelevant in this cached-feature
+            # path. Keeping the return shape makes it interchangeable with
+            # the full forward used during online inference.
+            return torch.zeros_like(normalized_violation_area), normalized_violation_area
+        if query_masks is not None:
+            if points is None or candidate_features is None:
+                raise ValueError("full query forward requires point and direction input")
+            if return_violation_ranking_scores:
+                return self.forward_query_violation_ranking_batch(
+                    points,
+                    candidate_features,
+                    query_masks,
+                )
+            return self.forward_query_violation_batch(
+                points,
+                candidate_features,
+                query_masks,
+                return_violation_logits=return_violation_logits,
+            )
         del global_features
+        if points is None or candidate_features is None:
+            raise ValueError("point and direction input are required")
         if candidate_features.shape[-1] != 3:
             raise ValueError(
                 "Point-direction interaction accepts direction XYZ only"
@@ -494,6 +563,141 @@ class PointDirectionInteractionScorer(nn.Module):
                 feature_parts.insert(7, support_fraction[:, :, None])
             features.append(torch.cat(feature_parts, dim=-1))
         return torch.cat(features, dim=1)
+
+    def _grouped_query_direction_features(
+        self,
+        points: torch.Tensor,
+        directions: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> torch.Tensor:
+        """Extract lightweight query features for several masks of one part."""
+        if points.shape[0] != 1 or directions.shape[0] != 1:
+            raise ValueError("grouped query features expect one part")
+        return torch.cat(
+            [
+                self._query_direction_features(
+                    points,
+                    directions,
+                    query_masks[index:index + 1],
+                )
+                for index in range(query_masks.shape[0])
+            ],
+            dim=0,
+        )
+
+    def query_violation_inputs(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return area scores and shared features for the violation-area head.
+
+        The expensive point/direction encoding is evaluated once for all
+        queries of a part.  The query masks only select and summarize those
+        direction-conditioned features.
+        """
+        if (
+            self.violation_area_head is None
+            and self.violation_ranking_head is None
+        ):
+            raise RuntimeError(
+                "A violation area or ranking head must be enabled"
+            )
+        if points.shape[0] != 1 or candidate_features.shape[0] != 1:
+            raise ValueError("grouped query evaluation expects one part")
+        if candidate_features.shape[-1] != 3:
+            raise ValueError(
+                "Point-direction interaction accepts direction XYZ only"
+            )
+        if query_masks.ndim == 2:
+            query_masks = query_masks[:, :, None]
+        if query_masks.ndim != 3 or query_masks.shape[1] != points.shape[1]:
+            raise ValueError("query_masks must have shape [queries, points, 1]")
+
+        directions = candidate_features[:, :, :3]
+        query_count = query_masks.shape[0]
+        representations, pooled = self._encode_directions(
+            points,
+            directions,
+            query_masks,
+        )
+        query_features = self._grouped_query_direction_features(
+            points,
+            directions,
+            query_masks,
+        )
+        if self.query_point_pool:
+            if pooled is None:
+                raise RuntimeError("query point pooling did not produce features")
+            query_features = torch.cat((query_features, pooled), dim=-1)
+        query_input = torch.cat(
+            [
+                representations.expand(query_count, -1, -1),
+                query_features,
+            ],
+            dim=-1,
+        )
+        area_scores = self.score_head(representations).squeeze(-1)
+        return area_scores.expand(query_count, -1), query_input
+
+    def forward_query_violation_ranking_batch(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return support-area scores, violation logits and rank scores.
+
+        Higher violation-ranking scores mean a smaller predicted violation.
+        No physical violation area is predicted by this path.
+        """
+        if self.query_head is None or self.violation_ranking_head is None:
+            raise RuntimeError(
+                "Violation classifier and ranking head must be enabled"
+            )
+        area_scores, query_input = self.query_violation_inputs(
+            points,
+            candidate_features,
+            query_masks,
+        )
+        violation_logits = self.query_head(query_input).squeeze(-1)
+        violation_ranking_scores = (
+            self.violation_ranking_head(query_input).squeeze(-1)
+        )
+        return area_scores, violation_logits, violation_ranking_scores
+
+    def forward_query_violation_batch(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+        return_violation_logits: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        """Return support-area scores and dimensionless violation areas.
+
+        The second output is nonnegative and does not depend on any ground
+        truth area.  Callers multiply it by the input geometry radius squared
+        to obtain millimetres squared.
+        """
+        area_scores, query_input = self.query_violation_inputs(
+            points,
+            candidate_features,
+            query_masks,
+        )
+        normalized_violation_area = F.softplus(
+            self.violation_area_head(query_input).squeeze(-1)
+        )
+        if return_violation_logits:
+            if self.query_head is None:
+                raise RuntimeError("Violation classifier was not enabled")
+            violation_logits = self.query_head(query_input).squeeze(-1)
+            return (
+                area_scores,
+                normalized_violation_area,
+                violation_logits,
+            )
+        return area_scores, normalized_violation_area
 
     def forward_conditioned(
         self,

@@ -5,6 +5,8 @@
 | 脚本 | 作用 |
 |---|---|
 | `build_query_dataset.py` | 构建 query 条件标签 |
+| `build_layered_query_dataset.py` | 构建多层投影面积和连续违规面积的 query 标签 |
+| `finalize_layered_query_split.py` | 将重建后的 query 数据按原 6348/500 零件划分移动到 fit/test |
 | `resample_query_dataset.py` | 重采样点云和 query mask，核对原方向、面积和可行性标签 |
 | `smoke_query_ptv3.py` | 用真实 8192 点零件检查 PTv3 CUDA 前向、反向和 query 输出 |
 | `train_query_transformer_area.py` | 用固定面积标签训练局部 Transformer 或官方 PTv3 |
@@ -14,6 +16,8 @@
 | `evaluate_query_conditioned.py` | 评估完整条件推荐器 |
 | `evaluate_query_ensemble.py` | 评估多个 query head 的概率集成 |
 | `train_query_area_head.py` | 在冻结几何和 query head 上训练 query-conditioned 面积 head |
+| `train_query_violation_area.py` | 冻结面积 backbone；支持连续违规面积头，或 BCE + 纯排序的违规优先级头，并支持冻结特征缓存和三卡 DDP |
+| `evaluate_query_violation_area.py` | 在 train/test 上评估连续违规面积或 BCE + 违规排序分的字典序推荐 |
 | `evaluate_query_mask_ablation.py` | 对比 query mask 和 zero mask |
 | `benchmark_query_inference.py` | 测量单零件完整 query 推理延迟和峰值显存 |
 | `run_query_preview.py` | 单零件推理和三联图 |

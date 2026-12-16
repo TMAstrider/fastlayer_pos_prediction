@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Query 违规面积 & 支撑面积 · Dataflow 与 Loss</title>
+<style>
+:root{--bg:#f4f6f8;--paper:#fff;--ink:#141a20;--muted:#6b7883;--line:#dfe5ea;
+--blue:#2563c9;--bluebg:#eef3fd;--green:#0f8a63;--greenbg:#e9f6f1;
+--orange:#c26a00;--orangebg:#fff4e3;--red:#c0392b;--redbg:#fdeeec;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+.wrap{max-width:1180px;margin:0 auto;padding:32px 24px 80px;}
+h1{font-size:26px;margin:0 0 6px;letter-spacing:-.3px}
+.sub{color:var(--muted);margin:0 0 28px;font-size:14px}
+h2{font-size:19px;margin:38px 0 12px;padding-bottom:7px;border-bottom:2px solid var(--line)}
+h3{font-size:15.5px;margin:22px 0 8px;color:#2a333c}
+.card{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:14px 0;
+box-shadow:0 1px 2px rgba(20,30,40,.04);}
+.note{border-left:4px solid var(--blue);background:var(--bluebg);padding:12px 16px;border-radius:0 8px 8px 0;margin:14px 0;}
+.note.warn{border-color:var(--orange);background:var(--orangebg);}
+.note.good{border-color:var(--green);background:var(--greenbg);}
+.note.bad{border-color:var(--red);background:var(--redbg);}
+.mermaid{background:#fff;text-align:center;padding:8px 0;overflow-x:auto;}
+table{border-collapse:collapse;width:100%;font-size:13.5px;margin:12px 0;}
+th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;}
+th{background:#f7f9fa;font-weight:600;}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;}
+code{background:#f0f3f6;border-radius:4px;padding:1px 5px;font-size:12.8px;
+font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+.formula{background:#fbfcfd;border:1px solid var(--line);border-radius:9px;
+padding:14px 18px;margin:12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+font-size:13.2px;line-height:1.85;white-space:pre-wrap;}
+.formula .cm{color:var(--muted)}
+.tag{display:inline-block;font-size:11.5px;padding:1px 8px;border-radius:20px;
+background:var(--bluebg);color:var(--blue);border:1px solid #cfdefa;margin-left:6px;vertical-align:2px;}
+.tag.g{background:var(--greenbg);color:var(--green);border-color:#c8e9dc;}
+.tag.o{background:var(--orangebg);color:var(--orange);border-color:#f3ddba;}
+.tag.r{background:var(--redbg);color:var(--red);border-color:#f5cdc8;}
+canvas{width:100%;height:280px;display:block;}
+.small{font-size:13px;color:var(--muted)}
+ul{margin:8px 0;padding-left:22px}li{margin:4px 0}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.17.1/dist/mermaid.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+
+<h1>支撑面积 & Query 违规面积 · 网络结构与训练目标</h1>
+<p class="sub">PointDirectionInteractionScorer · 32768 点 · 256 方向 · 两阶段训练 · 生成于 2026-12-15</p>
+
+<div class="note">
+<b>一句话总结：</b>两个任务共享同一个「零件 × 方向」几何编码器，但各自接独立的头。
+支撑面积头在阶段一训好后就冻结；query 违规头在阶段二单独训练，
+输出的是<b>违规占比</b>（违规面积 ÷ 该方向总面积），不是绝对面积。
+</div>
+
+<h2>一、支撑面积预测 dataflow</h2>
+
+<div class="mermaid">
+flowchart TB
+    subgraph IN["输入"]
+        M["零件点云<br/>P: 32768 × 3"]
+        N["点法向<br/>N: 32768 × 3"]
+        U["候选构建方向<br/>u: 256 × 3"]
+    end
+
+    subgraph ENC["共享几何编码器（阶段一训练，阶段二冻结）"]
+        PMLP["point_mlp 逐点共享 MLP<br/>Conv1d 6→64→128→128<br/>每层 BatchNorm + SiLU<br/>输出 32768 × 128"]
+        PC["point_condition<br/>Linear 128 → 64<br/>得到 point_base"]
+        DIR["direction_mlp<br/>Linear 3→128 + SiLU + LayerNorm<br/>Linear 128→128 + SiLU"]
+        GEO["geometry_mlp<br/>输入 5 维：n·u, p·u, 切向半径, |n·u|, |p|<br/>Linear 5→64 + SiLU + LayerNorm"]
+        FILM["FiLM 条件化<br/>conditioned = point_base·(1+tanh scale)<br/>+ bias + geometry_embedding<br/>形状 32768 × 256 × 64"]
+        REF["condition_refine<br/>SiLU → LayerNorm → Dropout<br/>Linear 64→64 → SiLU → LayerNorm"]
+        SAL["salience_head<br/>Linear 64 → 1<br/>softmax over 32768 点"]
+        POOL["聚合：salience 加权和 + max<br/>→ 每个方向 64+64 = 128 维"]
+        REP["方向表示<br/>concat[direction 128, weighted 64, max 64]<br/>= 256 × 256"]
+    end
+
+    subgraph HEAD_A["面积头（已冻结）"]
+        SH["score_head MLP<br/>Linear 256→128 → SiLU → LayerNorm → Dropout<br/>Linear 128→64 → SiLU → Linear 64→1"]
+        SCORE["面积分 s(u)<br/>256 个值，越大 = 支撑面积越小"]
+    end
+
+    M --> PMLP
+    N --> PMLP
+    PMLP --> PC --> FILM
+    U --> DIR
+    DIR --> FILM
+    M --> GEO
+    N --> GEO
+    U --> GEO
+    GEO --> FILM
+    FILM --> REF --> SAL
+    REF --> POOL
+    SAL --> POOL
+    POOL --> REP
+    DIR --> REP
+    REP --> SH --> SCORE
+
+    style IN fill:#f7f9fa,stroke:#dfe5ea
+    style ENC fill:#eef3fd,stroke:#c3d5f5
+    style HEAD_A fill:#e9f6f1,stroke:#bfe5d6
+</div>
+
+<div class="card">
+<h3>面积 loss（阶段一）</h3>
+<div class="formula"><span class="cm"># 目标：每个方向一个归一化面积分 t(u)，越大越好</span>
+L_area = MSE(s(u), t(u))
+
+<span class="cm"># 方向对排序：同一零件内随机采 128 对方向</span>
+L_pair = mean_softplus( −sign(t_i − t_j) · (s_i − s_j) )
+
+<span class="cm"># 头部聚焦：真实最优的 10 个方向，各自对抗 64 个随机方向</span>
+L_topk = mean_softplus( s_neg − s_pos ) · gap_weight
+
+L_stage1 = 1.0·L_area + 0.5·L_pair + 2.0·L_topk</div>
+<p class="small">三个 loss 都作用在<b>同一组 256 个方向</b>上，且都是「方向之间比较」的形式。
+阶段一没有 query 参与，纯几何任务，所以能训到 Spearman 0.972。</p>
+</div>
+
+<h2>二、Query 违规面积预测 dataflow</h2>
+
+<div class="mermaid">
+flowchart TB
+    subgraph IN2["输入"]
+        M2["零件点云<br/>P: 32768 × 6（XYZ+法向）"]
+        U2["候选方向 u: 256 × 3"]
+        Q["用户选的保护面<br/>→ query 点掩码 m: 32768 × 1"]
+    end
+
+    subgraph FROZEN["冻结的几何编码器（复用左边）"]
+        REP2["方向表示 r(u)<br/>256 × 256"]
+    end
+
+    subgraph QFEAT["query 方向特征（76 维）"]
+        QP["保护点单独池化<br/>∑ conditioned·m / ∑m<br/>→ 64 维"]
+        QS["12 个统计量<br/>query 点占比 / 高度均值·标准差·最大<br/>n·u 均值·|·| 均值 / 朝下比例<br/>query 质心·u / query 法向·u"]
+        QCAT["concat → 76 维"]
+    end
+
+    subgraph HEAD_Q["违规头（阶段二训练，唯一可训练部分）"]
+        QIN["concat[r(u) 256, q(u) 76] → 332"]
+        QH1["violation_area_head<br/>Linear 332→64 → SiLU → LayerNorm → Dropout<br/>Linear 64→1"]
+        SP["softplus → v̂(u) ≥ 0"]
+        RATIO["v̂ ∈ [0,1] 解释为违规占比<br/>违规面积 = v̂ × 总面积"]
+        LOGIT["query_head（同结构）<br/>→ 违规 logit"]
+    end
+
+    M2 --> REP2
+    U2 --> REP2
+    Q --> QP
+    Q --> QS
+    QP --> QCAT
+    QS --> QCAT
+    REP2 --> QIN
+    QCAT --> QIN
+    QIN --> QH1 --> SP --> RATIO
+    QIN --> LOGIT
+
+    style IN2 fill:#f7f9fa,stroke:#dfe5ea
+    style FROZEN fill:#f0f1f3,stroke:#d5d9dd
+    style QFEAT fill:#fff4e3,stroke:#f0d5ab
+    style HEAD_Q fill:#eef3fd,stroke:#c3d5f5
+</div>
+
+<div class="card">
+<h3>违规 loss（阶段二）</h3>
+<div class="formula"><span class="cm"># 真实标签：ρ(u) = 违规面积(u) / 总面积(u) ∈ [0,1]</span>
+<span class="cm"># 模型输出 v̂(u)，clamp 到 [0,1]</span>
+
+<span class="cm"># ① 判「是否违规」—— 解决回归学不到精确 0 的问题</span>
+L_zero = BCE( logit(u),  1[ρ(u) &gt; 0] )
+
+<span class="cm"># ② 判「违规多少」—— 只在真实违规的方向上算</span>
+L_mag = SmoothL1( log(1 + v̂/ε),  log(1 + ρ/ε) )    ε = 1e-4
+
+L_stage2 = 0.25·L_zero + 1.0·L_mag</div>
+<p class="small">两项看的是<b>同一个输出</b>，只是一个约束「是不是 0」、一个约束「有多大」。
+没有额外的分类头，也没有 BCE 与回归互相拉扯的问题。</p>
+</div>
+
+<h2>三、为什么 loss 在降、指标却 plateau</h2>
+
+<div class="note warn">
+<b>核心原因：loss 是在 256 个方向上平均的，指标只看排序最前面那 1 个 / 5 个。</b><br>
+这两个量的敏感度差了两个数量级。
+</div>
+
+<h3>具体数字（32768 · ratio loss · 固定轮数）</h3>
+<table>
+<tr><th>epoch</th><th class="n">train loss</th><th class="n">Top-1 可行</th><th class="n">Top-5 可行</th><th class="n">Top-5 near</th><th class="n">Top-10 near</th></tr>
+<tr><td>0</td><td class="n">0.793</td><td class="n">76.5%</td><td class="n">92.6%</td><td class="n">40.1%</td><td class="n">44.0%</td></tr>
+<tr><td>4</td><td class="n">0.398</td><td class="n" style="color:#c0392b">40.9%</td><td class="n">70.6%</td><td class="n">56.0%</td><td class="n">65.2%</td></tr>
+<tr><td>10</td><td class="n">0.296</td><td class="n" style="color:#c0392b">50.8%</td><td class="n">79.8%</td><td class="n">56.2%</td><td class="n">60.9%</td></tr>
+<tr><td>14</td><td class="n">0.263</td><td class="n">69.3%</td><td class="n">89.9%</td><td class="n">52.1%</td><td class="n">56.6%</td></tr>
+</table>
+
+<div class="card">
+<canvas id="c1"></canvas>
+</div>
+
+<h3>三个层次的原因</h3>
+
+<div class="card">
+<p><b>1. 损失的「平均」和指标的「头部」不是一回事。</b></p>
+<p>256 个方向里，可能 200 个明显违规（ρ≈0.5）、56 个明显可行（ρ=0）。
+模型把这 200 个从 0.6 拉到 0.5，loss 就在降——但它们<b>本来就排在后面</b>，降不降都不影响 Top-1。
+真正决定 Top-1 的是容差边界附近那两三个方向（比如 ρ=0.001 和 ρ=0.003 谁排前面），
+它们在 loss 里只占 <code>2/256</code>，梯度几乎可以忽略。</p>
+</div>
+
+<div class="card">
+<p><b>2. 面积头是冻结的，它的排序误差是固定天花板。</b></p>
+<p>Top-1 可行率 = 违规头判对 <b>且</b> 面积头把它排第一。面积头自己的 Top-1 精确命中只有 31%，
+这个 31% 是违规头再怎么训都突破不了的。
+这也解释了为什么 Top-5 near 能到 52% 而 Top-1 near 只有 32%——「前五里有没有好答案」和「第一名选谁」是两个难度。</p>
+</div>
+
+<div class="card">
+<p><b>3. 单个 step 的梯度噪声大。</b></p>
+<p>一个 step 只处理一个零件，而 query 数从 1 到 7 不等，样本量每次都在变。
+训练 loss 平滑下降（右下图），但参数更新方向在抖——这就是 Top-1 在 0.41~0.77 之间来回跳的直接原因。
+</p>
+</div>
+
+<canvas id="c2"></canvas>
+
+<h2>四、现状与瓶颈</h2>
+
+<table>
+<tr><th>指标</th><th class="n">旧方案<br/>（绝对面积 + dev 选择）</th><th class="n">ratio 方案<br/>（固定轮数）</th></tr>
+<tr><td>Top-1 可行率</td><td class="n">56.7%</td><td class="n"><b>69.3%</b></td></tr>
+<tr><td>Top-5 可行率</td><td class="n">84.1%</td><td class="n"><b>89.9%</b></td></tr>
+<tr><td>Top-10 可行率</td><td class="n">92.6%</td><td class="n"><b>94.0%</b></td></tr>
+<tr><td>Top-5 near（≤10%）</td><td class="n">41.9%</td><td class="n"><b>52.1%</b></td></tr>
+<tr><td>Top-10 near（≤10%）</td><td class="n">55.5%</td><td class="n"><b>56.6%</b></td></tr>
+<tr><td>Top-1 违规面积 P90</td><td class="n">6.6 mm²</td><td class="n"><b>5.7 mm²</b></td></tr>
+<tr><td>train / test Top-1 可行</td><td class="n">—</td><td class="n">71.7% / 69.3%</td></tr>
+</table>
+
+<div class="note good">
+train 和 test 几乎一致，说明<b>没有过拟合</b>，现在的数字是可信的。
+</div>
+
+<h3>按 query 类型拆开（32768 · ratio）</h3>
+<table>
+<tr><th>query 类型</th><th class="n">数量</th><th class="n">Top-1 可行</th><th class="n">Top-5 可行</th></tr>
+<tr><td>大支撑区（min_area）</td><td class="n">100</td><td class="n"><b>100%</b></td><td class="n"><b>100%</b></td></tr>
+<tr><td>单个孔/流道（feature）</td><td class="n">343</td><td class="n">48.4%</td><td class="n">81.9%</td></tr>
+<tr><td>全部内孔合并（all_cyl）</td><td class="n">52</td><td class="n">26.9%</td><td class="n">67.3%</td></tr>
+</table>
+
+<div class="note bad">
+<b>小 query 的判定边界几乎和几何精度重合。</b>feature query 的容差中位数是 1.0 mm²，
+而真实最小违规面积中位数是 0.75 mm²——<b>容差比最小违规还大</b>。
+72.6% 的 feature query 里，最小违规不到容差的两倍。
+这不是「模型学不会小孔」，是判定阈值卡在了投影栅格（0.5 mm，一格 0.25 mm²）的精度极限上。
+</div>
+
+<h2>五、下一步</h2>
+<ul>
+<li><b>梯度累积</b>（已实现，验证中）：8 个零件的梯度加起来再更新一次，把有效 batch 从 1 提到 8，压 Top-1 的抖动。</li>
+<li><b>边界排序 loss</b>：现在的 BCE 和回归都是逐方向独立算的，方向之间没有比较关系。需要在容差边界附近采样方向对，让模型学「真实 ρ 更小的那个，预测也要更小」。</li>
+<li><b>小 query 专项</b>：提高 query 区域的采样密度，或对保护点单独做局部池化，而不是和全局 32768 点一起池化。</li>
+</ul>
+
+</div>
+<script>
+const D={"epochs": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "t1f": [0.7646, 0.7685, 0.7179, 0.5875, 0.4086, 0.6926, 0.6342, 0.6245, 0.7432, 0.6109, 0.5078, 0.7607, 0.6128, 0.7218, 0.6926], "t5f": [0.9261, 0.9066, 0.8755, 0.8405, 0.7062, 0.8696, 0.8619, 0.8599, 0.8911, 0.8405, 0.7977, 0.8852, 0.8191, 0.8911, 0.8988], "t10f": [0.9514, 0.9416, 0.9144, 0.9105, 0.8327, 0.9008, 0.9086, 0.9047, 0.9144, 0.893, 0.8638, 0.9105, 0.8891, 0.9202, 0.9397], "t1n": [0.2704, 0.2451, 0.286, 0.3016, 0.2257, 0.3171, 0.3035, 0.286, 0.2879, 0.286, 0.2704, 0.3171, 0.3405, 0.3307, 0.323], "t5n": [0.4008, 0.3677, 0.4047, 0.5486, 0.5603, 0.4864, 0.5097, 0.5039, 0.4105, 0.4961, 0.5623, 0.4591, 0.5175, 0.4903, 0.5214], "t10n": [0.4397, 0.4183, 0.4436, 0.6148, 0.6518, 0.5214, 0.5545, 0.5603, 0.4377, 0.5525, 0.6089, 0.5039, 0.5661, 0.5175, 0.5661], "loss": [0.79341, 0.53278, 0.4714, 0.44886, 0.39812, 0.37441, 0.35381, 0.34024, 0.32431, 0.30915, 0.29575, 0.30596, 0.27954, 0.26631, 0.26336]};
+Chart.defaults.font.family='-apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+Chart.defaults.font.size=12;
+Chart.defaults.color='#6b7883';
+new Chart(document.getElementById('c1'),{
+ type:'line',
+ data:{labels:D.epochs.map(e=>'ep'+e),datasets:[
+  {label:'Top-1 可行',data:D.t1f,borderColor:'#2563c9',backgroundColor:'#2563c9',tension:.25,pointRadius:3},
+  {label:'Top-5 可行',data:D.t5f,borderColor:'#0f8a63',backgroundColor:'#0f8a63',tension:.25,pointRadius:3},
+  {label:'Top-5 near',data:D.t5n,borderColor:'#c26a00',backgroundColor:'#c26a00',borderDash:[6,3],tension:.25,pointRadius:3},
+ ]},
+ options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},
+  plugins:{legend:{position:'top'}},scales:{y:{min:0,max:1,ticks:{format:{style:'percent'}}}}}
+});
+new Chart(document.getElementById('c2'),{
+ type:'line',
+ data:{labels:D.epochs.map(e=>'ep'+e),datasets:[
+  {label:'train loss',data:D.loss,borderColor:'#c0392b',backgroundColor:'#c0392b22',fill:true,tension:.25,pointRadius:3},
+ ]},
+ options:{responsive:true,maintainAspectRatio:false,
+  plugins:{legend:{position:'top'},title:{display:true,text:'训练 loss 平滑下降 —— 但指标没有同步上升'}},
+  scales:{y:{beginAtZero:false}}}
+});
+mermaid.initialize({startOnLoad:true,theme:'base',themeVariables:{
+ primaryColor:'#eef3fd',primaryBorderColor:'#c3d5f5',primaryTextColor:'#141a20',
+ lineColor:'#8a98a5',fontSize:'14px'},flowchart:{curve:'basis',htmlLabels:true,nodeSpacing:28,rankSpacing:40}});
+</script>
+</body>
+</html>

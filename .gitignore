@@ -46,6 +46,7 @@
 /native/*.dll
 /native/*.exp
 /native/*.lib
+/native/*.so
 /native/build_forward.bat
 /native/third_party/nlohmann/json.hpp
 

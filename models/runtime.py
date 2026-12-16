@@ -38,13 +38,40 @@ def load_query_model(
     )
     config = checkpoint["config"]
     model_config = config.get("model_config")
-    if not isinstance(model_config, dict):
-        raise ValueError(
-            "query checkpoint has no model_config; retrain it with "
-            "scripts/train_query_conditioned.py"
-        )
-    architecture = str(config.get("architecture", "point_direction"))
     state_dict = checkpoint["model_state_dict"]
+    if not isinstance(model_config, dict):
+        has_violation_output = (
+            "violation_area_head.0.weight" in state_dict
+            or "violation_ranking_head.0.weight" in state_dict
+        )
+        if not has_violation_output:
+            raise ValueError(
+                "query checkpoint has no model_config and no violation output"
+            )
+        model_config = {
+            "point_channels": 6,
+            "interaction_point_dim": int(
+                config.get("point_embedding_dim", 128)
+            ),
+            "interaction_hidden_dim": int(
+                config.get("interaction_hidden_dim", 64)
+            ),
+            "direction_hidden_dim": int(
+                config.get("direction_hidden_dim", 128)
+            ),
+            "candidate_chunk_size": int(
+                config.get("candidate_chunk_size", 128)
+            ),
+            "dropout": float(config.get("dropout", 0.05)),
+            "query_point_pool": bool(config.get("query_point_pool", False)),
+            "query_support_angle_feature": bool(
+                config.get("query_support_angle_feature", False)
+            ),
+            "query_support_angle_deg": float(
+                config.get("query_support_angle_deg", 45.0)
+            ),
+        }
+    architecture = str(config.get("architecture", "point_direction"))
     if architecture == "ptv3":
         model = PTv3QueryScorer(**model_config, enable_query_head=True,
                                 query_hidden_dim=int(config["query_hidden_dim"])).to(device)
@@ -70,6 +97,14 @@ def load_query_model(
         # layout from the first query-head layer so those checkpoints remain
         # evaluable and cannot be mistaken for a different model.
         query_weight = state_dict.get("query_head.0.weight")
+        query_head_enabled = bool(
+            query_weight is not None
+            or "query_head.0.weight" in state_dict
+        )
+        violation_area_enabled = "violation_area_head.0.weight" in state_dict
+        violation_ranking_enabled = (
+            "violation_ranking_head.0.weight" in state_dict
+        )
         query_area_enabled = bool(
             model_config.get("enable_query_area_head", False)
             or "query_area_head.0.weight" in state_dict
@@ -99,7 +134,7 @@ def load_query_model(
             direction_hidden_dim=int(model_config["direction_hidden_dim"]),
             candidate_chunk_size=int(model_config["candidate_chunk_size"]),
             dropout=float(model_config["dropout"]),
-            enable_query_head=True,
+            enable_query_head=query_head_enabled,
             query_hidden_dim=int(config.get("query_hidden_dim", 64)),
             conditioning_stages=int(model_config.get("conditioning_stages", 1)),
             query_point_pool=pool,
@@ -109,6 +144,19 @@ def load_query_model(
             ),
             enable_query_area_head=query_area_enabled,
             query_area_hidden_dim=int(config.get("query_area_hidden_dim", 64)),
+            enable_violation_area_head=violation_area_enabled,
+            violation_area_hidden_dim=int(
+                config.get("violation_area_hidden_dim", 128)
+            ),
+            enable_violation_ranking_head=violation_ranking_enabled,
+            violation_ranking_hidden_dim=int(
+                config.get("violation_ranking_hidden_dim", 128)
+            ),
+            score_head_style=(
+                "mlp"
+                if any(key.startswith("score_head.0.") for key in state_dict)
+                else "linear"
+            ),
         ).to(device)
     else:
         raise ValueError(f"unsupported query model architecture: {architecture}")
@@ -133,7 +181,9 @@ class QueryCheckpointRuntime:
 
         self.manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.point_count = int(self.manifest["input"]["point_count"])
-        self.threshold = float(self.manifest["inference"]["threshold"])
+        self.threshold = float(
+            self.manifest["inference"].get("threshold", 0.5)
+        )
         self.directions = np.load(
             self.bundle_dir / self.manifest["files"]["directions"]
         ).astype(np.float32)
@@ -161,7 +211,7 @@ class QueryCheckpointRuntime:
         normals: np.ndarray,
         query_mask: np.ndarray,
         allow_empty_query: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
         points = np.asarray(points, dtype=np.float32)
         normals = np.asarray(normals, dtype=np.float32)
         query_mask = np.asarray(query_mask, dtype=np.float32).reshape(-1)
@@ -186,7 +236,7 @@ class QueryCheckpointRuntime:
         ).to(self.device)
         direction_tensor = torch.from_numpy(self.directions[None]).to(self.device)
         mask_tensor = torch.from_numpy(query_mask[None, :, None]).to(self.device)
-        return point_tensor, direction_tensor, mask_tensor
+        return point_tensor, direction_tensor, mask_tensor, radius
 
     @torch.no_grad()
     def predict(
@@ -198,18 +248,141 @@ class QueryCheckpointRuntime:
         threshold: float | None = None,
         allow_empty_query: bool = False,
         feasible_probability_weight: float = 0.0,
+        protected_surface_area_mm2: float | None = None,
     ) -> dict[str, Any]:
         """Return ranked candidates; geometry verification remains external."""
         if top_k < 1:
             raise ValueError("top_k must be positive")
+        continuous_violation = (
+            getattr(self.model, "violation_area_head", None) is not None
+            and getattr(self.model, "query_head", None) is None
+        )
+        point_tensor, direction_tensor, mask_tensor, radius = self._prepare_inputs(
+            points, normals, query_mask, allow_empty_query
+        )
+        if continuous_violation:
+            if protected_surface_area_mm2 is None:
+                raise ValueError(
+                    "protected_surface_area_mm2 is required for a continuous "
+                    "violation-area checkpoint"
+                )
+            protected_surface_area = float(protected_surface_area_mm2)
+            if protected_surface_area <= 0.0:
+                raise ValueError(
+                    "protected_surface_area_mm2 must be positive"
+                )
+            area_scores, normalized_violation = (
+                self.model.forward_query_violation_batch(
+                    point_tensor,
+                    direction_tensor,
+                    mask_tensor,
+                )
+            )
+            scores_np = area_scores[0].cpu().numpy().astype(np.float64)
+            violation_np = (
+                normalized_violation[0].cpu().numpy().astype(np.float64)
+                * radius * radius
+            )
+            tolerance = max(1.0, 0.01 * protected_surface_area)
+            predicted_feasible = violation_np <= tolerance
+            order = np.concatenate([
+                np.flatnonzero(predicted_feasible)[
+                    np.argsort(
+                        -scores_np[predicted_feasible], kind="stable"
+                    )
+                ],
+                np.flatnonzero(~predicted_feasible)[
+                    np.argsort(
+                        violation_np[~predicted_feasible], kind="stable"
+                    )
+                ],
+            ])
+            ranked = order[:top_k]
+            return {
+                "has_predicted_feasible": bool(predicted_feasible.any()),
+                "directions": self.directions[ranked].tolist(),
+                "direction_indices": [int(index) for index in ranked],
+                "score": scores_np[ranked].tolist(),
+                "predicted_violation_area_mm2": violation_np[ranked].tolist(),
+                "violation_tolerance_mm2": float(tolerance),
+                "protected_surface_area_mm2": protected_surface_area,
+                "requires_deterministic_geometry_verification": True,
+            }
+
+        violation_ranking = (
+            getattr(self.model, "violation_ranking_head", None) is not None
+            and getattr(self.model, "query_head", None) is not None
+        )
+        if violation_ranking:
+            (
+                area_scores,
+                violation_logits,
+                violation_ranking_scores,
+            ) = self.model.forward_query_violation_ranking_batch(
+                point_tensor,
+                direction_tensor,
+                mask_tensor,
+            )
+            threshold_value = (
+                self.threshold if threshold is None else float(threshold)
+            )
+            if not 0.0 <= threshold_value <= 1.0:
+                raise ValueError(
+                    "threshold must be between zero and one"
+                )
+            support_scores = (
+                area_scores[0].cpu().numpy().astype(np.float64)
+            )
+            probabilities = torch.sigmoid(
+                violation_logits
+            )[0].cpu().numpy().astype(np.float64)
+            ranking_scores = (
+                violation_ranking_scores[0]
+                .cpu()
+                .numpy()
+                .astype(np.float64)
+            )
+            predicted_feasible = probabilities < threshold_value
+            feasible = np.flatnonzero(predicted_feasible)
+            infeasible = np.flatnonzero(~predicted_feasible)
+            feasible_order = feasible[
+                np.argsort(
+                    -support_scores[feasible],
+                    kind="stable",
+                )
+            ]
+            infeasible_order = infeasible[
+                np.lexsort((
+                    -support_scores[infeasible],
+                    -ranking_scores[infeasible],
+                ))
+            ]
+            order = np.concatenate([feasible_order, infeasible_order])
+            ranked = order[:top_k]
+            return {
+                "threshold": threshold_value,
+                "has_predicted_feasible": bool(
+                    predicted_feasible.any()
+                ),
+                "directions": self.directions[ranked].tolist(),
+                "direction_indices": [
+                    int(index) for index in ranked
+                ],
+                "score": support_scores[ranked].tolist(),
+                "predicted_violation_probability": (
+                    probabilities[ranked].tolist()
+                ),
+                "violation_ranking_score": (
+                    ranking_scores[ranked].tolist()
+                ),
+                "requires_deterministic_geometry_verification": True,
+            }
+
         threshold_value = self.threshold if threshold is None else float(threshold)
         if not 0.0 <= threshold_value <= 1.0:
             raise ValueError("threshold must be between zero and one")
         if feasible_probability_weight < 0:
             raise ValueError("feasible probability weight must be nonnegative")
-        point_tensor, direction_tensor, mask_tensor = self._prepare_inputs(
-            points, normals, query_mask, allow_empty_query
-        )
         if getattr(self.model, "query_area_head", None) is not None:
             _, logits, areas = self.model.forward_conditioned_with_query_area(
                 point_tensor, direction_tensor, mask_tensor

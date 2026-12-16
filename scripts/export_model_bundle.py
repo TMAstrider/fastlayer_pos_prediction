@@ -44,6 +44,13 @@ def export_bundle(checkpoint: Path, output_dir: Path, force: bool = False) -> Pa
         checkpoint, map_location="cpu", weights_only=False
     )
     config = checkpoint_payload.get("config", {})
+    state_dict = checkpoint_payload["model_state_dict"]
+    continuous_violation = any(
+        key.startswith("violation_area_head.") for key in state_dict
+    )
+    violation_ranking = any(
+        key.startswith("violation_ranking_head.") for key in state_dict
+    )
     point_count = int(config.get("point_count", 4096))
     direction_count = int(config.get("direction_count", 256))
     architecture = str(config.get("architecture", "point_direction"))
@@ -77,10 +84,61 @@ def export_bundle(checkpoint: Path, output_dir: Path, force: bool = False) -> Pa
             "direction_order": "fibonacci_sphere_v1; use directions.npy exactly",
         },
         "inference": {
-            "threshold": float(config.get("threshold", 0.5)),
-            "ranking": "predicted query-feasible first, then descending model area score",
-            "final_acceptance": "deterministic support/query geometry verification is mandatory",
-            "label_mode": "source_only",
+            **(
+                {
+                    "protocol": "query_bce_violation_ranking",
+                    "threshold": float(config.get("threshold", 0.5)),
+                    "violation_output": (
+                        "relative ranking score only; not physical area"
+                    ),
+                    "ranking": (
+                        "BCE-predicted feasible first by descending "
+                        "support-area score; predicted infeasible candidates "
+                        "by descending violation-ranking score, then "
+                        "descending support-area score"
+                    ),
+                    "numeric_violation_area_output": False,
+                    "final_acceptance": (
+                        "deterministic support/query geometry verification "
+                        "is mandatory"
+                    ),
+                    "label_mode": "layered_area_ranking",
+                }
+                if violation_ranking
+                else (
+                {
+                    "violation_area_unit": "mm^2",
+                    "violation_feasibility_rule": (
+                        "predicted area <= max(1 mm^2, "
+                        "0.01 * protected_surface_area_mm2)"
+                    ),
+                    "protected_surface_area_required": True,
+                    "ranking": (
+                        "predicted query-feasible first by descending "
+                        "support-area score, then infeasible directions by "
+                        "ascending predicted violation area"
+                    ),
+                    "final_acceptance": (
+                        "deterministic support/query geometry verification "
+                        "is mandatory"
+                    ),
+                    "label_mode": "layered_area",
+                }
+                if continuous_violation
+                else {
+                    "threshold": float(config.get("threshold", 0.5)),
+                    "ranking": (
+                        "predicted query-feasible first, then descending "
+                        "model area score"
+                    ),
+                    "final_acceptance": (
+                        "deterministic support/query geometry verification "
+                        "is mandatory"
+                    ),
+                    "label_mode": "source_only",
+                }
+                )
+            ),
         },
         "files": {
             "checkpoint": checkpoint_out.name,
@@ -92,12 +150,29 @@ def export_bundle(checkpoint: Path, output_dir: Path, force: bool = False) -> Pa
             "direction candidates are discrete; output is not a continuous rotation",
         ],
     }
+    if continuous_violation and not violation_ranking:
+        manifest["input"]["protected_surface_area_mm2"] = (
+            "sum of triangle surface areas selected by the protected-face query"
+        )
     (output_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if violation_ranking:
+        inference_note = (
+            "The model predicts query feasibility and relative violation "
+            "severity.\nIt does not predict violation area in mm^2.\n"
+        )
+    elif continuous_violation:
+        inference_note = (
+            "Provide protected_surface_area_mm2 with the query mask. The model\n"
+            "predicts violation area in mm^2 and applies max(1, 1% * area).\n"
+        )
+    else:
+        inference_note = "The model predicts a query feasibility probability.\n"
     (output_dir / "README.txt").write_text(
         "Load manifest.json, query_head_model.pt, and directions.npy together.\n"
-        "The model output is a ranked candidate list. Always run deterministic\n"
+        + inference_note
+        + "The model output is a ranked candidate list. Always run deterministic\n"
         "geometry verification before accepting a pose. See\n"
         "docs/QUERY_CHECKPOINT_HANDOFF.md in the source repository.\n",
         encoding="utf-8",

@@ -337,6 +337,53 @@ python scripts/evaluate_query_mask_ablation.py \
 
 完整实验设定和基线见 [EXPERIMENTS.md](EXPERIMENTS.md)。
 
+### 6848 零件的 BCE + 违规排序推荐
+
+当前 query 接口使用三个分数：冻结面积 backbone 的支撑面积分、BCE 可行性分和
+独立违规排序分。违规面积不再输出 mm²；真实违规面积只作为训练排序标签。
+推荐采用字典序：BCE 预测可行的方向优先，组内按支撑面积；补位时按违规排序分，
+平手再按支撑面积。
+
+```bash
+python scripts/train_query_violation_area.py \
+  --checkpoint runs/ablation_B_pairwise_topk_6848_do005/step_00010000.pt \
+  --train-dir labels/layered_query_support_6848_rich_v2_32768/fit \
+  --test-dir labels/layered_query_support_6848_rich_v2_32768/test \
+  --output-dir runs/query_violation_ranking_B_6848_v1 \
+  --feature-cache-dir runs/query_violation_area_B_6848_v2/backbone_features \
+  --violation-classification-weight 1.0 \
+  --violation-ranking-head-weight 1.0 \
+  --violation-ranking-only
+```
+
+完整 test 上，条件违规排序 Spearman 为 B/C `0.912/0.911`，BCE 可行性 F1 为
+`0.899/0.903`。权重位于
+`runs/query_violation_ranking_{B,C}_6848_v1/step_00010000.pt`，完整结果见
+[违规排序实验报告](reports/query_violation_ranking_6848_2026-12-16.md)。
+
+后续 checkpoint 对照从 B 的 step 8,500 开始，并只在真实违规方向内部使用面积
+B 成功的 `pairwise + Top-K pairwise` 组合：
+
+```bash
+python scripts/train_query_violation_area.py \
+  --checkpoint runs/ablation_B_pairwise_topk_6848_do005/step_00008500.pt \
+  --train-dir labels/layered_query_support_6848_rich_v2_32768/fit \
+  --test-dir labels/layered_query_support_6848_rich_v2_32768/test \
+  --output-dir runs/query_violation_ranking_B8500_pairwise_topk_6848_v1 \
+  --feature-cache-dir runs/query_violation_ranking_B8500_pairwise_only_6848_v1/backbone_features \
+  --violation-classification-weight 1.0 \
+  --violation-ranking-head-weight 1.0 \
+  --violation-ranking-only \
+  --violation-ranking-loss-mode masked_violation \
+  --violation-ranking-pairwise-weight 0.5 \
+  --violation-ranking-topk-weight 2.0 \
+  --checkpoint-every 100 \
+  --eval-every 100
+```
+
+`weighted_global` 保留原先包含全部方向加权的 pairwise 口径，用于复现 B/C 阶段；
+`masked_violation` 的 BCE 继续监督全部方向，违规排序只监督真实违规定义。
+
 ### 局部 Point Transformer 对照
 
 仓库同时提供局部点 self-attention＋方向 cross-attention 的实验实现：

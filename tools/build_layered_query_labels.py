@@ -151,12 +151,12 @@ def build_layered_query_labels(
         raise ValueError("label file contains inconsistent arrays")
 
     vertices, faces = read_mesh(mesh_path)
+    _, mesh_normals, mesh_areas = triangle_geometry(vertices, faces)
     if resample_point_count is None:
         point_face_indices, maximum_surface_distance = map_points_to_faces(
             vertices, faces, points
         )
     else:
-        _, mesh_normals, mesh_areas = triangle_geometry(vertices, faces)
         if resample_point_count < 1 or mesh_areas.sum() <= 0:
             raise ValueError("resampling requires positive point count and mesh area")
         rng = np.random.default_rng(resample_seed)
@@ -183,8 +183,8 @@ def build_layered_query_labels(
     # the violation labels themselves are rasterized per query.
     source_parts = source_only_source_faces_by_direction(
         directions,
-        triangle_geometry(vertices, faces)[1],
-        triangle_geometry(vertices, faces)[2],
+        mesh_normals,
+        mesh_areas,
         recognized,
         limits,
     )
@@ -214,6 +214,14 @@ def build_layered_query_labels(
         np.asarray(resolved["no_support_face_indices"], dtype=np.int64)
         for resolved in resolved_queries
     ]
+    query_surface_area_mm2 = np.asarray(
+        [
+            float(mesh_areas[selected_faces].sum())
+            for selected_faces in protected_faces_by_query
+        ],
+        dtype=np.float64,
+    )
+    query_tolerance_mm2 = np.maximum(1.0, 0.01 * query_surface_area_mm2)
 
     index_chunks = [
         chunk.astype(np.int64)
@@ -292,7 +300,7 @@ def build_layered_query_labels(
         query_point_counts[query_index] = len(point_indices)
         query_exact_point_counts[query_index] = len(exact_indices)
 
-    feasible = protected_area < 1.0  # placeholder, recomputed below
+    feasible = protected_area <= query_tolerance_mm2[:, None]
     payload = {
         "directions": directions,
         "points": points,
@@ -301,6 +309,8 @@ def build_layered_query_labels(
         "layered_area_mm2": layered_area.astype(np.float32),
         "union_area_mm2": union_area.astype(np.float32),
         "protected_area_mm2": protected_area.astype(np.float32),
+        "query_surface_area_mm2": query_surface_area_mm2.astype(np.float32),
+        "query_tolerance_mm2": query_tolerance_mm2.astype(np.float32),
         "query_ids": np.asarray(
             [str(query["query_id"]) for query in all_queries], dtype="U128"
         ),
@@ -346,6 +356,8 @@ def build_layered_query_labels(
             "max_support_queries": int(max_support_queries),
         },
         "feasible_counts": feasible.sum(axis=1).astype(int).tolist(),
+        "query_surface_area_mm2": query_surface_area_mm2.tolist(),
+        "query_tolerance_mm2": query_tolerance_mm2.tolist(),
         "elapsed_seconds": time.monotonic() - started,
     }
     return payload, metadata

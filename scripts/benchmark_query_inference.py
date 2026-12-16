@@ -53,6 +53,10 @@ def main() -> None:
     model, config = load_query_model(checkpoint_path, device)
     examples = [(index, 0) for index in range(len(parts))]
     latencies = []
+    continuous_violation = (
+        getattr(model, "violation_area_head", None) is not None
+        and getattr(model, "query_head", None) is None
+    )
 
     @torch.no_grad()
     def run_once(example: tuple[int, int]) -> None:
@@ -64,7 +68,10 @@ def main() -> None:
             augment=False,
             generator=None,
         )
-        model.forward_conditioned(points, directions, masks)
+        if continuous_violation:
+            model.forward_query_violation_batch(points, directions, masks)
+        else:
+            model.forward_conditioned(points, directions, masks)
 
     for example in examples[:args.warmup_parts]:
         run_once(example)
