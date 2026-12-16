@@ -32,6 +32,7 @@
 /reports/html/*
 !/reports/html/*.html
 !/README.md
+!/EXPERIMENTS.md
 !/requirements.txt
 !/requirements-windows-runtime.txt
 !/requirements-windows-build.txt
