@@ -32,6 +32,10 @@ class PointDirectionInteractionScorer(nn.Module):
         enable_violation_ranking_head: bool = False,
         violation_ranking_hidden_dim: int = 64,
         score_head_style: str = "linear",
+        point_encoder_hidden_dims: tuple[int, ...] = (64, 128),
+        direction_mlp_layers: int = 2,
+        condition_refine_layers: int = 1,
+        score_head_hidden_dims: tuple[int, ...] = (128, 64),
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -45,8 +49,17 @@ class PointDirectionInteractionScorer(nn.Module):
             or violation_area_hidden_dim < 1
             or violation_ranking_hidden_dim < 1
             or conditioning_stages < 1
+            or direction_mlp_layers < 1
+            or condition_refine_layers < 1
         ):
             raise ValueError("Direction, chunk and head dimensions must be positive")
+        if (
+            not point_encoder_hidden_dims
+            or any(dim < 1 for dim in point_encoder_hidden_dims)
+            or not score_head_hidden_dims
+            or any(dim < 1 for dim in score_head_hidden_dims)
+        ):
+            raise ValueError("MLP hidden dimensions must be non-empty positive values")
         if score_head_style not in {"linear", "mlp"}:
             raise ValueError("score_head_style must be 'linear' or 'mlp'")
         self.candidate_chunk_size = candidate_chunk_size
@@ -59,24 +72,36 @@ class PointDirectionInteractionScorer(nn.Module):
         if not 0.0 < query_support_angle_deg < 90.0:
             raise ValueError("query support angle must be between zero and 90 degrees")
         self.query_support_angle_deg = float(query_support_angle_deg)
-        self.point_mlp = nn.Sequential(
-            nn.Conv1d(point_channels, 64, 1, bias=False),
-            nn.BatchNorm1d(64),
-            nn.SiLU(inplace=True),
-            nn.Conv1d(64, 128, 1, bias=False),
-            nn.BatchNorm1d(128),
-            nn.SiLU(inplace=True),
-            nn.Conv1d(128, point_embedding_dim, 1, bias=False),
-            nn.BatchNorm1d(point_embedding_dim),
-            nn.SiLU(inplace=True),
+        point_encoder: list[nn.Module] = []
+        point_width = point_channels
+        for hidden_dim in point_encoder_hidden_dims:
+            point_encoder.extend(
+                [
+                    nn.Conv1d(point_width, hidden_dim, 1, bias=False),
+                    nn.BatchNorm1d(hidden_dim),
+                    nn.SiLU(inplace=True),
+                ]
+            )
+            point_width = hidden_dim
+        point_encoder.extend(
+            [
+                nn.Conv1d(point_width, point_embedding_dim, 1, bias=False),
+                nn.BatchNorm1d(point_embedding_dim),
+                nn.SiLU(inplace=True),
+            ]
         )
-        self.direction_mlp = nn.Sequential(
-            nn.Linear(3, direction_hidden_dim),
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(direction_hidden_dim),
-            nn.Linear(direction_hidden_dim, direction_hidden_dim),
-            nn.SiLU(inplace=True),
-        )
+        self.point_mlp = nn.Sequential(*point_encoder)
+        direction_layers: list[nn.Module] = []
+        direction_width = 3
+        for layer_index in range(direction_mlp_layers):
+            direction_layers.append(
+                nn.Linear(direction_width, direction_hidden_dim)
+            )
+            direction_layers.append(nn.SiLU(inplace=True))
+            if layer_index + 1 < direction_mlp_layers:
+                direction_layers.append(nn.LayerNorm(direction_hidden_dim))
+            direction_width = direction_hidden_dim
+        self.direction_mlp = nn.Sequential(*direction_layers)
         self.geometry_mlp = nn.Sequential(
             nn.Linear(5, interaction_hidden_dim),
             nn.SiLU(inplace=True),
@@ -91,14 +116,26 @@ class PointDirectionInteractionScorer(nn.Module):
             direction_hidden_dim,
             2 * interaction_hidden_dim,
         )
-        self.condition_refine = nn.Sequential(
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(interaction_hidden_dim),
-            nn.Dropout(dropout),
-            nn.Linear(interaction_hidden_dim, interaction_hidden_dim),
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(interaction_hidden_dim),
+        condition_refine: list[nn.Module] = []
+        for _ in range(condition_refine_layers):
+            condition_refine.extend(
+                [
+                    nn.SiLU(inplace=True),
+                    nn.LayerNorm(interaction_hidden_dim),
+                    nn.Dropout(dropout),
+                    nn.Linear(
+                        interaction_hidden_dim,
+                        interaction_hidden_dim,
+                    ),
+                ]
+            )
+        condition_refine.extend(
+            [
+                nn.SiLU(inplace=True),
+                nn.LayerNorm(interaction_hidden_dim),
+            ]
         )
+        self.condition_refine = nn.Sequential(*condition_refine)
         self.extra_direction_conditions = nn.ModuleList()
         self.extra_condition_refines = nn.ModuleList()
         for _ in range(self.conditioning_stages - 1):
@@ -123,15 +160,21 @@ class PointDirectionInteractionScorer(nn.Module):
             # Legacy head written by tools/train_pointnet_direction_scorer.py.
             # Kept so a stage-2 query run can load a stage-1 area checkpoint
             # bit-exactly instead of silently dropping the trained head.
-            self.score_head = nn.Sequential(
-                nn.Linear(representation_dim, 128),
-                nn.SiLU(inplace=True),
-                nn.LayerNorm(128),
-                nn.Dropout(dropout),
-                nn.Linear(128, 64),
-                nn.SiLU(inplace=True),
-                nn.Linear(64, 1),
-            )
+            score_layers: list[nn.Module] = []
+            score_width = representation_dim
+            for layer_index, hidden_dim in enumerate(score_head_hidden_dims):
+                score_layers.append(nn.Linear(score_width, hidden_dim))
+                score_layers.append(nn.SiLU(inplace=True))
+                if layer_index == 0:
+                    score_layers.extend(
+                        [
+                            nn.LayerNorm(hidden_dim),
+                            nn.Dropout(dropout),
+                        ]
+                    )
+                score_width = hidden_dim
+            score_layers.append(nn.Linear(score_width, 1))
+            self.score_head = nn.Sequential(*score_layers)
         else:
             # A deep MLP here tended to collapse toward a per-part constant,
             # so the current head is a single linear map.

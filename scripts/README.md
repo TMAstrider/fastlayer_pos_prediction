@@ -1,6 +1,6 @@
 # Scripts
 
-只放正式的 query 条件位姿流水线入口：
+只放正式的面积排序与 query 条件位姿流水线入口：
 
 | 脚本 | 作用 |
 |---|---|
@@ -25,6 +25,10 @@
 | `export_onnx_model.py` | 从推理 bundle 导出软件集成用 ONNX |
 | `verify_onnx_model.py` | 对比 ONNX 与 PyTorch 的方向评分和排序 |
 | `run_fastpose_exe.py` | Windows EXE 的单零件命令行入口 |
+| `run_B_capacity_ablation_6848.sh` | B loss 下 724,738 参数、10,000 step 的面积容量消融 |
+| `run_B_capacity_4x_10epoch_6848.sh` | 2,986,370 参数、完整 10 epoch 的面积容量实验 |
+| `run_B_capacity_4x_20epoch_6848.sh` | 同容量、完整 20 epoch 的面积容量实验 |
+| `queue_B_capacity_4x_20epoch_6848.sh` | 等 10 epoch 训练完整结束后自动启动 20 epoch 实验的队列入口 |
 
 权重仍写入或读取原实验目录 `runs/<experiment>/`。辅助数据检查、支撑代理和渲染
 脚本继续放在 `tools/`。

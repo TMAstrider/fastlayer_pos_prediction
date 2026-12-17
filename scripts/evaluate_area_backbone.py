@@ -64,6 +64,26 @@ def load_area_model(
             dropout=float(model_config["dropout"]),
             enable_query_head=False,
             conditioning_stages=int(model_config.get("conditioning_stages", 1)),
+            point_encoder_hidden_dims=tuple(
+                model_config.get("point_encoder_hidden_dims", (64, 128))
+            ),
+            direction_mlp_layers=int(
+                model_config.get("direction_mlp_layers", 2)
+            ),
+            condition_refine_layers=int(
+                model_config.get("condition_refine_layers", 1)
+            ),
+            score_head_hidden_dims=tuple(
+                model_config.get("score_head_hidden_dims", (128, 64))
+            ),
+            score_head_style=(
+                "mlp"
+                if any(
+                    key.startswith("score_head.0.")
+                    for key in checkpoint["model_state_dict"]
+                )
+                else "linear"
+            ),
         ).to(device)
     else:
         raise ValueError(f"unsupported area architecture: {architecture}")

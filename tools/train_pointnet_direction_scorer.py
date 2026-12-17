@@ -187,6 +187,10 @@ class PointDirectionInteractionScorer(nn.Module):
         history_hidden_dim: int = 64,
         enable_query_head: bool = False,
         query_hidden_dim: int = 64,
+        point_encoder_hidden_dims: tuple[int, ...] = (64, 128),
+        direction_mlp_layers: int = 2,
+        condition_refine_layers: int = 1,
+        score_head_hidden_dims: tuple[int, ...] = (128, 64),
     ) -> None:
         super().__init__()
         if point_embedding_dim < 1 or interaction_hidden_dim < 1:
@@ -196,27 +200,48 @@ class PointDirectionInteractionScorer(nn.Module):
             or candidate_chunk_size < 1
             or history_hidden_dim < 1
             or query_hidden_dim < 1
+            or direction_mlp_layers < 1
+            or condition_refine_layers < 1
         ):
             raise ValueError("Direction, chunk and head dimensions must be positive")
+        if (
+            not point_encoder_hidden_dims
+            or any(dim < 1 for dim in point_encoder_hidden_dims)
+            or not score_head_hidden_dims
+            or any(dim < 1 for dim in score_head_hidden_dims)
+        ):
+            raise ValueError("MLP hidden dimensions must be non-empty positive values")
         self.candidate_chunk_size = candidate_chunk_size
-        self.point_mlp = nn.Sequential(
-            nn.Conv1d(point_channels, 64, 1, bias=False),
-            nn.BatchNorm1d(64),
-            nn.SiLU(inplace=True),
-            nn.Conv1d(64, 128, 1, bias=False),
-            nn.BatchNorm1d(128),
-            nn.SiLU(inplace=True),
-            nn.Conv1d(128, point_embedding_dim, 1, bias=False),
-            nn.BatchNorm1d(point_embedding_dim),
-            nn.SiLU(inplace=True),
+        point_encoder: list[nn.Module] = []
+        point_width = point_channels
+        for hidden_dim in point_encoder_hidden_dims:
+            point_encoder.extend(
+                [
+                    nn.Conv1d(point_width, hidden_dim, 1, bias=False),
+                    nn.BatchNorm1d(hidden_dim),
+                    nn.SiLU(inplace=True),
+                ]
+            )
+            point_width = hidden_dim
+        point_encoder.extend(
+            [
+                nn.Conv1d(point_width, point_embedding_dim, 1, bias=False),
+                nn.BatchNorm1d(point_embedding_dim),
+                nn.SiLU(inplace=True),
+            ]
         )
-        self.direction_mlp = nn.Sequential(
-            nn.Linear(3, direction_hidden_dim),
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(direction_hidden_dim),
-            nn.Linear(direction_hidden_dim, direction_hidden_dim),
-            nn.SiLU(inplace=True),
-        )
+        self.point_mlp = nn.Sequential(*point_encoder)
+        direction_layers: list[nn.Module] = []
+        direction_width = 3
+        for layer_index in range(direction_mlp_layers):
+            direction_layers.append(
+                nn.Linear(direction_width, direction_hidden_dim)
+            )
+            direction_layers.append(nn.SiLU(inplace=True))
+            if layer_index + 1 < direction_mlp_layers:
+                direction_layers.append(nn.LayerNorm(direction_hidden_dim))
+            direction_width = direction_hidden_dim
+        self.direction_mlp = nn.Sequential(*direction_layers)
         # n.u, p.u, tangential radius, |n.u|, and raw coordinate radius.
         self.geometry_mlp = nn.Sequential(
             nn.Linear(5, interaction_hidden_dim),
@@ -232,27 +257,45 @@ class PointDirectionInteractionScorer(nn.Module):
             direction_hidden_dim,
             2 * interaction_hidden_dim,
         )
-        self.condition_refine = nn.Sequential(
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(interaction_hidden_dim),
-            nn.Dropout(dropout),
-            nn.Linear(interaction_hidden_dim, interaction_hidden_dim),
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(interaction_hidden_dim),
+        condition_refine: list[nn.Module] = []
+        for _ in range(condition_refine_layers):
+            condition_refine.extend(
+                [
+                    nn.SiLU(inplace=True),
+                    nn.LayerNorm(interaction_hidden_dim),
+                    nn.Dropout(dropout),
+                    nn.Linear(
+                        interaction_hidden_dim,
+                        interaction_hidden_dim,
+                    ),
+                ]
+            )
+        condition_refine.extend(
+            [
+                nn.SiLU(inplace=True),
+                nn.LayerNorm(interaction_hidden_dim),
+            ]
         )
+        self.condition_refine = nn.Sequential(*condition_refine)
         self.salience_head = nn.Linear(interaction_hidden_dim, 1)
-        self.score_head = nn.Sequential(
-            nn.Linear(
-                direction_hidden_dim + 2 * interaction_hidden_dim,
-                128,
-            ),
-            nn.SiLU(inplace=True),
-            nn.LayerNorm(128),
-            nn.Dropout(dropout),
-            nn.Linear(128, 64),
-            nn.SiLU(inplace=True),
-            nn.Linear(64, 1),
+        representation_dim = (
+            direction_hidden_dim + 2 * interaction_hidden_dim
         )
+        score_layers: list[nn.Module] = []
+        score_width = representation_dim
+        for layer_index, hidden_dim in enumerate(score_head_hidden_dims):
+            score_layers.append(nn.Linear(score_width, hidden_dim))
+            score_layers.append(nn.SiLU(inplace=True))
+            if layer_index == 0:
+                score_layers.extend(
+                    [
+                        nn.LayerNorm(hidden_dim),
+                        nn.Dropout(dropout),
+                    ]
+                )
+            score_width = hidden_dim
+        score_layers.append(nn.Linear(score_width, 1))
+        self.score_head = nn.Sequential(*score_layers)
         representation_dim = (
             direction_hidden_dim + 2 * interaction_hidden_dim
         )
@@ -1629,6 +1672,39 @@ def main() -> None:
     parser.add_argument("--interaction-point-dim", type=int, default=128)
     parser.add_argument("--interaction-hidden-dim", type=int, default=64)
     parser.add_argument("--candidate-chunk-size", type=int, default=16)
+    parser.add_argument(
+        "--point-encoder-hidden-dims",
+        type=int,
+        nargs="+",
+        default=[64, 128],
+        help=(
+            "Hidden output channels before the final point embedding layer "
+            "for point_direction models. The default preserves the original "
+            "3-layer point encoder."
+        ),
+    )
+    parser.add_argument(
+        "--direction-mlp-layers",
+        type=int,
+        default=2,
+        help="Number of linear layers in the point_direction direction MLP.",
+    )
+    parser.add_argument(
+        "--condition-refine-layers",
+        type=int,
+        default=1,
+        help="Number of hidden refinement blocks after FiLM conditioning.",
+    )
+    parser.add_argument(
+        "--score-head-hidden-dims",
+        type=int,
+        nargs="+",
+        default=[128, 64],
+        help=(
+            "Hidden widths in the point_direction area score MLP. The "
+            "default preserves the B-experiment 256→128→64→1 head."
+        ),
+    )
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -1819,6 +1895,17 @@ def main() -> None:
         parser.error("--interaction-point-dim must be positive")
     if args.interaction_hidden_dim < 1:
         parser.error("--interaction-hidden-dim must be positive")
+    if (
+        not args.point_encoder_hidden_dims
+        or any(dim < 1 for dim in args.point_encoder_hidden_dims)
+        or not args.score_head_hidden_dims
+        or any(dim < 1 for dim in args.score_head_hidden_dims)
+    ):
+        parser.error("MLP hidden dimensions must be positive")
+    if args.direction_mlp_layers < 1:
+        parser.error("--direction-mlp-layers must be positive")
+    if args.condition_refine_layers < 1:
+        parser.error("--condition-refine-layers must be positive")
     if args.candidate_chunk_size < 1:
         parser.error("--candidate-chunk-size must be positive")
 
@@ -1950,6 +2037,12 @@ def main() -> None:
             direction_hidden_dim=args.direction_hidden_dim,
             candidate_chunk_size=args.candidate_chunk_size,
             dropout=args.dropout,
+            point_encoder_hidden_dims=tuple(
+                args.point_encoder_hidden_dims
+            ),
+            direction_mlp_layers=args.direction_mlp_layers,
+            condition_refine_layers=args.condition_refine_layers,
+            score_head_hidden_dims=tuple(args.score_head_hidden_dims),
         ).to(device)
     else:
         model = PointNetDirectionScorer(
@@ -2701,6 +2794,26 @@ def main() -> None:
                 if args.architecture == "point_direction"
                 else None
             ),
+            "point_encoder_hidden_dims": (
+                list(args.point_encoder_hidden_dims)
+                if args.architecture == "point_direction"
+                else None
+            ),
+            "direction_mlp_layers": (
+                args.direction_mlp_layers
+                if args.architecture == "point_direction"
+                else None
+            ),
+            "condition_refine_layers": (
+                args.condition_refine_layers
+                if args.architecture == "point_direction"
+                else None
+            ),
+            "score_head_hidden_dims": (
+                list(args.score_head_hidden_dims)
+                if args.architecture == "point_direction"
+                else None
+            ),
         },
         "test": {
             "network": test_network,
@@ -2768,6 +2881,26 @@ def main() -> None:
         ),
         "candidate_chunk_size": (
             args.candidate_chunk_size
+            if args.architecture == "point_direction"
+            else None
+        ),
+        "point_encoder_hidden_dims": (
+            list(args.point_encoder_hidden_dims)
+            if args.architecture == "point_direction"
+            else None
+        ),
+        "direction_mlp_layers": (
+            args.direction_mlp_layers
+            if args.architecture == "point_direction"
+            else None
+        ),
+        "condition_refine_layers": (
+            args.condition_refine_layers
+            if args.architecture == "point_direction"
+            else None
+        ),
+        "score_head_hidden_dims": (
+            list(args.score_head_hidden_dims)
             if args.architecture == "point_direction"
             else None
         ),

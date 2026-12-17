@@ -157,6 +157,18 @@ def load_query_model(
                 if any(key.startswith("score_head.0.") for key in state_dict)
                 else "linear"
             ),
+            point_encoder_hidden_dims=tuple(
+                model_config.get("point_encoder_hidden_dims", (64, 128))
+            ),
+            direction_mlp_layers=int(
+                model_config.get("direction_mlp_layers", 2)
+            ),
+            condition_refine_layers=int(
+                model_config.get("condition_refine_layers", 1)
+            ),
+            score_head_hidden_dims=tuple(
+                model_config.get("score_head_hidden_dims", (128, 64))
+            ),
         ).to(device)
     else:
         raise ValueError(f"unsupported query model architecture: {architecture}")
