@@ -31,6 +31,7 @@ class PointDirectionInteractionScorer(nn.Module):
         violation_area_hidden_dim: int = 64,
         enable_violation_ranking_head: bool = False,
         violation_ranking_hidden_dim: int = 64,
+        query_conditioned_score: bool = False,
         score_head_style: str = "linear",
         point_encoder_hidden_dims: tuple[int, ...] = (64, 128),
         direction_mlp_layers: int = 2,
@@ -68,6 +69,7 @@ class PointDirectionInteractionScorer(nn.Module):
         self.query_point_pool = query_point_pool
         self.query_area_hidden_dim = int(query_area_hidden_dim)
         self.query_support_angle_feature = query_support_angle_feature
+        self.query_conditioned_score = bool(query_conditioned_score)
         self.score_head_style = score_head_style
         if not 0.0 < query_support_angle_deg < 90.0:
             raise ValueError("query support angle must be between zero and 90 degrees")
@@ -156,12 +158,23 @@ class PointDirectionInteractionScorer(nn.Module):
             self.extra_condition_refines.append(residual_refine)
         self.salience_head = nn.Linear(interaction_hidden_dim, 1)
         representation_dim = direction_hidden_dim + 2 * interaction_hidden_dim
+        query_feature_dim = (
+            12
+            + int(query_support_angle_feature)
+            + (interaction_hidden_dim if query_point_pool else 0)
+        )
+        self.query_feature_dim = query_feature_dim
+        score_input_dim = (
+            representation_dim + query_feature_dim
+            if self.query_conditioned_score
+            else representation_dim
+        )
         if score_head_style == "mlp":
             # Legacy head written by tools/train_pointnet_direction_scorer.py.
             # Kept so a stage-2 query run can load a stage-1 area checkpoint
             # bit-exactly instead of silently dropping the trained head.
             score_layers: list[nn.Module] = []
-            score_width = representation_dim
+            score_width = score_input_dim
             for layer_index, hidden_dim in enumerate(score_head_hidden_dims):
                 score_layers.append(nn.Linear(score_width, hidden_dim))
                 score_layers.append(nn.SiLU(inplace=True))
@@ -178,7 +191,7 @@ class PointDirectionInteractionScorer(nn.Module):
         else:
             # A deep MLP here tended to collapse toward a per-part constant,
             # so the current head is a single linear map.
-            self.score_head = nn.Linear(representation_dim, 1)
+            self.score_head = nn.Linear(score_input_dim, 1)
         representation_dim = (
             direction_hidden_dim + 2 * interaction_hidden_dim
         )
@@ -194,12 +207,6 @@ class PointDirectionInteractionScorer(nn.Module):
             if enable_history_head
             else None
         )
-        query_feature_dim = (
-            12
-            + int(query_support_angle_feature)
-            + (interaction_hidden_dim if query_point_pool else 0)
-        )
-        self.query_feature_dim = query_feature_dim
         self.query_head = (
             nn.Sequential(
                 nn.Linear(
@@ -424,6 +431,12 @@ class PointDirectionInteractionScorer(nn.Module):
         if query_masks is not None:
             if points is None or candidate_features is None:
                 raise ValueError("full query forward requires point and direction input")
+            if self.query_conditioned_score:
+                return self.forward_query_final_ranking(
+                    points,
+                    candidate_features,
+                    query_masks,
+                )
             if return_violation_ranking_scores:
                 return self.forward_query_violation_ranking_batch(
                     points,
@@ -448,6 +461,57 @@ class PointDirectionInteractionScorer(nn.Module):
             candidate_features[:, :, :3],
         )
         return self.score_head(representations).squeeze(-1)
+
+    def forward_query_final_ranking(
+        self,
+        points: torch.Tensor,
+        candidate_features: torch.Tensor,
+        query_masks: torch.Tensor,
+    ) -> torch.Tensor:
+        """Score the lexicographic final recommendation for every query.
+
+        The point cloud and query masks enter the shared direction-conditioned
+        geometry encoder. A single score head then returns one final ordering
+        score per query and direction; no intermediate area or violation heads
+        are produced.
+        """
+        if not self.query_conditioned_score:
+            raise RuntimeError("A query-conditioned score head was not enabled")
+        if points.shape[0] != 1 or candidate_features.shape[0] != 1:
+            raise ValueError("grouped query evaluation expects one part")
+        if candidate_features.shape[-1] != 3:
+            raise ValueError(
+                "Point-direction interaction accepts direction XYZ only"
+            )
+        if query_masks.ndim == 2:
+            query_masks = query_masks[:, :, None]
+        if query_masks.ndim != 3 or query_masks.shape[1] != points.shape[1]:
+            raise ValueError("query_masks must have shape [queries, points, 1]")
+
+        directions = candidate_features[:, :, :3]
+        query_count = query_masks.shape[0]
+        representations, pooled = self._encode_directions(
+            points,
+            directions,
+            query_masks,
+        )
+        query_features = self._grouped_query_direction_features(
+            points,
+            directions,
+            query_masks,
+        )
+        if self.query_point_pool:
+            if pooled is None:
+                raise RuntimeError("query point pooling did not produce features")
+            query_features = torch.cat((query_features, pooled), dim=-1)
+        query_input = torch.cat(
+            [
+                representations.expand(query_count, -1, -1),
+                query_features,
+            ],
+            dim=-1,
+        )
+        return self.score_head(query_input).squeeze(-1)
 
     def forward_dual(
         self,

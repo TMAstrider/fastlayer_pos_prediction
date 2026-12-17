@@ -30,6 +30,7 @@
 | `run_B_capacity_4x_20epoch_6848.sh` | 同容量、完整 20 epoch 的面积容量实验 |
 | `queue_B_capacity_4x_20epoch_6848.sh` | 等 10 epoch 训练完整结束后自动启动 20 epoch 实验的队列入口 |
 | `run_query_pairwise_4x20e_6848.sh` | 冻结 4x/20 epoch 最佳面积 backbone，按 weighted-global pairwise 训练 query BCE 和违规排序 head |
+| `run_query_end_to_end_ranking_6848.sh` | 从 4x/20 epoch 面积模型初始化，联合微调点云、mask 和单 head，直接拟合合成的最终推荐排序 |
 
 权重仍写入或读取原实验目录 `runs/<experiment>/`。辅助数据检查、支撑代理和渲染
 脚本继续放在 `tools/`。
