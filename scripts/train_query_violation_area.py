@@ -714,16 +714,40 @@ def build_model(
         weights_only=False,
     )
     state_dict = checkpoint.get("model_state_dict", checkpoint)
+    backbone_config = checkpoint.get("config", {})
+    if not isinstance(backbone_config, dict):
+        backbone_config = {}
+    architecture = str(
+        backbone_config.get("architecture", "point_direction")
+    )
+    if architecture not in {
+        "point_direction",
+        "pointnet_point_direction",
+        "point_direction_multistage",
+    }:
+        raise ValueError(
+            f"query violation training requires a point-direction area "
+            f"backbone, got {architecture}"
+        )
     score_head_style = (
         "mlp"
         if any(key.startswith("score_head.0.") for key in state_dict)
         else "linear"
     )
     model = PointDirectionInteractionScorer(
-        point_channels=6,
-        point_embedding_dim=128,
-        interaction_hidden_dim=64,
-        direction_hidden_dim=128,
+        point_channels=int(backbone_config.get("point_channels", 6)),
+        point_embedding_dim=int(
+            backbone_config.get(
+                "interaction_point_dim",
+                backbone_config.get("point_embedding_dim", 128),
+            )
+        ),
+        interaction_hidden_dim=int(
+            backbone_config.get("interaction_hidden_dim", 64)
+        ),
+        direction_hidden_dim=int(
+            backbone_config.get("direction_hidden_dim", 128)
+        ),
         candidate_chunk_size=candidate_chunk_size,
         dropout=dropout,
         enable_query_head=enable_violation_classifier,
@@ -733,6 +757,24 @@ def build_model(
         enable_violation_ranking_head=enable_violation_ranking_head,
         violation_ranking_hidden_dim=128,
         score_head_style=score_head_style,
+        point_encoder_hidden_dims=tuple(
+            backbone_config.get(
+                "point_encoder_hidden_dims",
+                (64, 128),
+            )
+        ),
+        direction_mlp_layers=int(
+            backbone_config.get("direction_mlp_layers", 2)
+        ),
+        condition_refine_layers=int(
+            backbone_config.get("condition_refine_layers", 1)
+        ),
+        score_head_hidden_dims=tuple(
+            backbone_config.get(
+                "score_head_hidden_dims",
+                (128, 64),
+            )
+        ),
     ).to(device)
     incompatible = model.load_state_dict(state_dict, strict=False)
     unexpected = list(incompatible.unexpected_keys)

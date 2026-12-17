@@ -523,3 +523,66 @@ Top-5/Top-10 覆盖更多近优解，step 6,000 更合适。
 （step 41,000）和 NDCG@5 0.99869（step 39,500）。综合选择分数保存的
 `best_model.pt` 是 step 39,500，Top-1/Top-5/Top-10 为
 `75.0% / 96.8% / 98.6%`。
+
+## 2026-12-17：4x/20 epoch 面积 backbone 上的 query pairwise
+
+### 方法确认
+
+此前的 6848 query 消融中，综合最终推荐效果最好的是旧 B 的
+`weighted_global pairwise only`：
+
+- BCE 监督每个方向是否违反 query；
+- 违规排序 head 使用全局候选 pair，并对真实违规方向内部的 pair 额外加权；
+- 训练全部 256 个方向，保留可行/违规边界附近的排序信息；
+- 不使用 masked Top-K 或 listwise。
+
+该口径最终达到 Top-1 实际可行 82.94%、Top-1 可行且 ≤5% 52.17%、
+Top-5 可行且 ≤5% 73.58%。相对地，`masked_violation` 的
+pairwise+Top-K 为 80.43% / 43.08% / 69.70%；B8500 上只跑到约
+1,900 step 的 masked pairwise-only 也不足以形成完整对照。
+
+### 新实验设置
+
+- 冻结面积 backbone：
+  `runs/ablation_B_4x_20epoch_6848_do005/best_model.pt`（step 39,500，
+  2,986,370 参数）
+- 数据：`labels/layered_query_support_6848_rich_v2_32768`
+- Query 数据：6,348 train / 500 test 零件
+- 输入：32,768 点 XYZ + normal、query 点级 mask、256 个候选方向
+- 输出：面积排序分、BCE 违规可行性分、违规严重度排序分
+- 查询排序：预测可行优先，再按面积排序；需要补位时按违规严重度排序
+- Loss：BCE `1.0` + weighted-global pairwise 违规排序 `1.0`；
+  Top-K 和 listwise 权重均为 0
+- 曝光：每 query 256 个 pair，其中全局方向和真实违规方向 pair 均有监督
+- 训练：冻结面积 backbone，仅训练 BCE 和违规排序 head；三卡 DDP、
+  每卡 batch 1、dropout 0.05、10,000 step
+- 学习率：前 500 step warmup，随后 cosine decay `1e-3 -> 1e-5`
+- 保存评估：每 500 step 独立保存；每 1,000 step 在完整 test 和 512 个
+  固定 train 零件上评估
+- 产物：
+  `runs/query_violation_ranking_B4x20e39500_weighted_pairwise_6848_v1/`
+- 启动脚本：`scripts/run_query_pairwise_4x20e_6848.sh`
+
+### 结果
+
+训练已完成到 step 10,000，约 4.73 个 epoch，query head 训练耗时
+714 秒。每 500 step 的 checkpoint 均已独立保存，最终模型为
+`step_00010000.pt`。
+
+500 个 test 零件共 1,834 个 query；固定抽取的 512 个 train 零件共
+1,911 个 query：
+
+| 指标 | 旧 B query 结果 | 新 4x/20e test | 新 4x/20e train |
+| --- | ---: | ---: | ---: |
+| BCE 可行性 F1 | 89.87% | 90.18% | 90.37% |
+| 违规排序 Spearman | 0.9123 | 0.9146 | 0.9216 |
+| Top-1 实际可行 | 82.94% | 83.20% | 82.36% |
+| Top-5 中存在可行方向 | 97.50% | 97.36% | 96.71% |
+| Top-1 可行且 <=5% | 52.17% | 57.64% | 56.70% |
+| Top-5 可行且 <=5% | 73.58% | 77.47% | 76.11% |
+| 首个实际可行方向面积 / oracle | 2.447 | 1.919 | 1.840 |
+
+4x/20 epoch backbone 的主要收益体现在最终推荐：test 上 Top-1 可行且
+<=5% 提高 5.47 个百分点，Top-5 可行且 <=5% 提高 3.89 个百分点，
+首个实际可行方向的面积/oracle 从 2.447 降至 1.919。Top-5 是否存在
+可行方向基本持平，下降 0.14 个百分点。
